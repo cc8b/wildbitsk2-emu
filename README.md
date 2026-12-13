@@ -12,7 +12,7 @@ also uses X11 and ALSA development packages. On Debian or Ubuntu install
 `build-essential pkg-config libx11-dev libasound2-dev`.
 
 ```sh
-git clone https://github.com/benjcooley/wildbitsk2-emu.git
+git clone https://github.com/cc8b/wildbitsk2-emu.git
 cd wildbitsk2-emu
 make run
 ```
