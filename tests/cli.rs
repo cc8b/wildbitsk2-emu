@@ -335,3 +335,114 @@ fn sd_image_must_exist_and_contain_complete_sectors() {
     assert!(output.status.success(), "{output:?}");
     assert_eq!(fs::read(path).unwrap(), [0x5a; 512]);
 }
+
+#[test]
+fn wav_records_psg_samples_at_the_guest_rate_without_a_device() {
+    let dir = WorkDir::new();
+    // Route the two chips separately and turn on only the left chip,
+    // with tone divider 254 (about 440 Hz). STP leaves the tone running.
+    let code = [
+        0xa9, 4, 0x8d, 0xa1, 0xd6, // stereo
+        0xa9, 0x8e, 0x8d, 0x00, 0xd6, // low four bits
+        0xa9, 0x0f, 0x8d, 0x00, 0xd6, // six high bits
+        0xa9, 0x90, 0x8d, 0x00, 0xd6, 0xdb, // max volume
+    ];
+    let mut image = vec![b'Z', 0, 0x20, 0, code.len() as u8, 0, 0];
+    image.extend(code);
+    image.extend([0, 0x20, 0, 0, 0, 0]);
+    fs::write(dir.0.join("tone.pgz"), image).unwrap();
+    fs::write(dir.0.join("input.keys"), "0 Space down\n1 Space up\n").unwrap();
+    let args = [
+        "tone.pgz",
+        "--frames",
+        "60",
+        "--keys",
+        "input.keys",
+        "--wav",
+        "tone.wav",
+    ];
+    let result = dir.run(&args);
+    assert!(result.status.success(), "{result:?}");
+    let wav = fs::read(dir.0.join("tone.wav")).unwrap();
+    let field = |i| u32::from_le_bytes(wav[i..i + 4].try_into().unwrap());
+    assert_eq!(wav.len(), 44 + 48000 * 4);
+    assert_eq!(&wav[..4], b"RIFF");
+    assert_eq!(field(4), wav.len() as u32 - 8);
+    assert_eq!(&wav[8..16], b"WAVEfmt ");
+    assert_eq!(field(16), 16);
+    assert_eq!(&wav[20..24], &[1, 0, 2, 0]);
+    assert_eq!(field(24), 48000);
+    assert_eq!(field(28), 192000);
+    assert_eq!(&wav[32..40], b"\x04\x00\x10\x00data");
+    assert_eq!(field(40), 192000);
+    let mut rising = 0;
+    let mut prev = 0;
+    for pair in wav[44..].chunks_exact(4) {
+        let left = i16::from_le_bytes([pair[0], pair[1]]);
+        assert_eq!(&pair[2..], &[0, 0]);
+        if prev <= 0 && left > 0 {
+            rising += 1;
+        }
+        prev = left;
+    }
+    assert!((439..=442).contains(&rising), "observed {rising} Hz");
+
+    // The video pipe must remain byte-clean. The same guest run produces
+    // the same PCM prefix regardless of whether images are captured.
+    let mut args = args.to_vec();
+    args[2] = "2";
+    args.push("--rgb-frames");
+    let result = dir.run(&args);
+    assert!(result.status.success());
+    assert_eq!(result.stdout.len(), 2 * 640 * 480 * 3);
+    let short = fs::read(dir.0.join("tone.wav")).unwrap();
+    assert_eq!(short.len(), 44 + 2 * 800 * 4);
+    assert_eq!(&short[44..], &wav[44..short.len()]);
+}
+
+#[test]
+fn wav_uses_actual_scanline_counts_and_keeps_partial_samples() {
+    let dir = WorkDir::new();
+    let mut pgz = program(3);
+    pgz[8] = 7; // Select 70 Hz from the second refresh onward.
+    fs::write(dir.0.join("mode.pgz"), pgz).unwrap();
+    for (frames, pairs) in [("0", 0), ("1", 800), ("2", 1485), ("8", 5600)] {
+        let output = dir.run(&["mode.pgz", "--frames", frames, "--wav", "mode.wav"]);
+        assert!(output.status.success(), "{output:?}");
+        let recording = fs::read(dir.0.join("mode.wav")).unwrap();
+        assert_eq!(recording.len(), 44 + pairs * 4);
+        assert!(recording[44..].iter().all(|&b| b == 0));
+    }
+}
+
+#[test]
+fn wav_paths_cannot_destroy_replay_inputs() {
+    let dir = WorkDir::new();
+    let pgz = program(3);
+    fs::write(dir.0.join("boot.pgz"), &pgz).unwrap();
+    fs::write(dir.0.join("replay.keys"), "0 5 down\n").unwrap();
+    dir.reject(&["--wav", "test.wav"], "--wav requires --frames");
+    let mut args = vec![
+        "boot.pgz",
+        "--frames",
+        "2",
+        "--keys",
+        "replay.keys",
+        "--wav",
+        "./boot.pgz",
+    ];
+    dir.reject(&args, "--wav must differ");
+    args[6] = "replay.keys";
+    dir.reject(&args, "--wav must differ");
+    #[cfg(unix)]
+    {
+        fs::hard_link(dir.0.join("boot.pgz"), dir.0.join("boot.wav")).unwrap();
+        args[6] = "boot.wav";
+        dir.reject(&args, "--wav must differ");
+    }
+    args[6] = "out";
+    args.extend(["--png", "./out"]);
+    dir.reject(&args, "different paths");
+    assert_eq!(fs::read(dir.0.join("boot.pgz")).unwrap(), pgz);
+    assert_eq!(fs::read(dir.0.join("replay.keys")).unwrap(), b"0 5 down\n");
+}

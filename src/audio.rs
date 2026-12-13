@@ -1,13 +1,14 @@
 //! F256-compatible stereo SN76489 pair. Chapter 8 describes the PSG
 //! ports, chapter 17 the mono/stereo switch and piezo speaker.
 //! https://github.com/pweingar/C256jrManual/blob/main/tex/f256jr_ref.pdf
-//! Only an interactive session calls start(). Headless execution never
-//! probes the host device or spends CPU time synthesizing sound.
+//! Only interactive sessions open the host device. A headless replay
+//! synthesizes samples only if the caller explicitly requests a WAV.
+mod wav;
 
 #[derive(Default)]
 pub struct Audio {
-    #[cfg(any(feature = "sound", test))]
     mixer: synth::Mixer,
+    recorder: Option<wav::Recorder>,
     #[cfg(feature = "sound")]
     device: Option<playback::Output>,
 }
@@ -27,10 +28,7 @@ impl Audio {
     }
 
     pub fn write(&mut self, addr: u16, data: u8) {
-        #[cfg(any(feature = "sound", test))]
         self.mixer.write(addr, data);
-        #[cfg(not(any(feature = "sound", test)))]
-        let _ = (addr, data);
     }
 
     pub fn advance(&mut self, cycles: u32) {
@@ -38,12 +36,31 @@ impl Audio {
         if let Some(output) = &mut self.device {
             output.advance(&mut self.mixer, cycles);
         }
-        #[cfg(not(feature = "sound"))]
-        let _ = cycles;
+        if let Some(output) = &mut self.recorder {
+            output.advance(&mut self.mixer, cycles);
+        }
+    }
+
+    pub fn record(&mut self, path: &std::path::Path) -> std::io::Result<()> {
+        self.recorder = Some(wav::Recorder::new(path)?);
+        Ok(())
+    }
+
+    pub fn end_frame(&mut self) -> std::io::Result<()> {
+        if let Some(output) = &mut self.recorder {
+            output.end_frame()?;
+        }
+        Ok(())
+    }
+
+    pub fn finish(&mut self) -> std::io::Result<()> {
+        if let Some(output) = self.recorder.take() {
+            output.finish()?;
+        }
+        Ok(())
     }
 }
 
-#[cfg(any(feature = "sound", test))]
 mod synth {
     // Two decibels of attenuation per step, with 15 reserved for mute.
     const LEVEL: [f32; 16] = [

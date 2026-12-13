@@ -23,7 +23,7 @@ use std::{
 
 const HELP: &str = "k2emu [PROGRAM.pgz] [--flash FILE] [--font FILE] [--sd IMAGE]
        [--frames N] [--keys FILE] [--text] [--png FILE] [--rotate right|left]
-       [--expect TEXT] [--check-basic] [--rgb-frames]
+       [--expect TEXT] [--check-basic] [--rgb-frames] [--wav FILE]
 
 Boot the Wildbits K2 MMU firmware, or cold-load a standalone PGZ.
 --flash FILE    Boot a local 512 KiB MMU flash image
@@ -32,6 +32,7 @@ Boot the Wildbits K2 MMU firmware, or cold-load a standalone PGZ.
 --keys FILE     Before each frame, replay PS/2 events (e.g. 0 Left down)
 --text          Print the final text plane
 --png FILE      Save the final screen
+--wav FILE      With --frames, record the guest mixer at 48 kHz, PCM16 stereo
 --rgb-frames    With --frames, stream every frame as RGB24 to stdout
 --rotate DIR    Turn the display and image outputs 90 degrees right or left
 --expect TEXT   Check a substring of the text plane
@@ -49,6 +50,7 @@ struct Options {
     frames: Option<u64>,
     keys: Option<PathBuf>,
     png: Option<PathBuf>,
+    wav: Option<PathBuf>,
     rgb_frames: bool,
     rotation: Rotation,
     expect: Option<String>,
@@ -66,6 +68,7 @@ fn options() -> Result<Options, String> {
             "--font" => opt.font = Some(next()?.into()),
             "--sd" => opt.sd = Some(next()?.into()),
             "--png" => opt.png = Some(next()?.into()),
+            "--wav" => opt.wav = Some(next()?.into()),
             "--rgb-frames" => opt.rgb_frames = true,
             "--rotate" => {
                 opt.rotation = match next()?.as_str() {
@@ -95,7 +98,27 @@ fn options() -> Result<Options, String> {
     if opt.keys.is_some() && opt.frames.is_none() {
         return Err("--keys requires --frames N".into());
     }
+    if opt.wav.is_some() && opt.frames.is_none() {
+        return Err("--wav requires --frames N".into());
+    }
     Ok(opt)
+}
+
+// Treat aliases (including symbolic links) as the same file. A newly
+// requested output may not exist yet, so also resolve its parent.
+fn same_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    if let (Ok(x), Ok(y)) = (a.metadata(), b.metadata()) {
+        use std::os::unix::fs::MetadataExt;
+        return x.dev() == y.dev() && x.ino() == y.ino();
+    }
+    let resolve = |p: &Path| {
+        p.canonicalize().ok().or_else(|| {
+            let path = std::path::absolute(p).ok()?;
+            Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?))
+        })
+    };
+    a == b || matches!((resolve(a), resolve(b)), (Some(x), Some(y)) if x == y)
 }
 
 fn read(path: &Path) -> Result<Vec<u8>, String> {
@@ -106,6 +129,31 @@ fn boot(opt: &Options) -> Result<(Board, Cpu), String> {
     let dir = env::var_os("K2EMU_FIRMWARE")
         .map(PathBuf::from)
         .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("build/firmware"));
+    let flash_path = opt.flash.clone().unwrap_or_else(|| dir.join("flash2.bin"));
+    let font_path = opt
+        .font
+        .clone()
+        .unwrap_or_else(|| dir.join("f256jr_std-charset.fnt"));
+    let firmware = opt.program.is_none();
+    let inputs = [
+        opt.program.as_ref(),
+        opt.keys.as_ref(),
+        opt.sd.as_ref(),
+        firmware.then_some(&flash_path),
+        (firmware || opt.font.is_some()).then_some(&font_path),
+    ];
+    for (flag, output) in [("--wav", &opt.wav), ("--png", &opt.png)] {
+        if let Some(path) = output {
+            if inputs.into_iter().flatten().any(|p| same_file(path, p)) {
+                return Err(format!("{flag} must differ from all input paths"));
+            }
+        }
+    }
+    if let (Some(wav), Some(png)) = (&opt.wav, &opt.png) {
+        if same_file(wav, png) {
+            return Err("--wav and --png must use different paths".into());
+        }
+    }
     let (flash, font) = if opt.program.is_some() {
         (
             Vec::new(),
@@ -116,11 +164,6 @@ fn boot(opt: &Options) -> Result<(Board, Cpu), String> {
                 .unwrap_or_default(),
         )
     } else {
-        let flash = opt.flash.clone().unwrap_or_else(|| dir.join("flash2.bin"));
-        let font = opt
-            .font
-            .clone()
-            .unwrap_or_else(|| dir.join("f256jr_std-charset.fnt"));
         let load = |path: &Path, size: usize| -> Result<Vec<u8>, String> {
             let data = read(path)
                 .map_err(|e| format!("{e}\nUse make firmware or specify --flash and --font."))?;
@@ -133,7 +176,7 @@ fn boot(opt: &Options) -> Result<(Board, Cpu), String> {
             }
             Ok(data)
         };
-        (load(&flash, 524288)?, load(&font, 2048)?)
+        (load(&flash_path, 524288)?, load(&font_path, 2048)?)
     };
     let mut board = Board::new(flash, &font)?;
     if let Some(path) = &opt.sd {
@@ -277,10 +320,20 @@ fn run() -> Result<(), String> {
         check_basic(&mut board, &mut cpu)?;
     }
     if opt.frames.is_some() || opt.check_basic {
+        if let Some(path) = &opt.wav {
+            board
+                .audio
+                .record(path)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+        }
         let mut stream = opt.rgb_frames.then(|| io::stdout().lock());
         for frame in 0..opt.frames.unwrap_or(0) {
             replay.inject(frame, &mut board.keyboard);
             board.frame(&mut cpu);
+            board
+                .audio
+                .end_frame()
+                .map_err(|e| format!("writing WAV frame {frame}: {e}"))?;
             if let Some(out) = &mut stream {
                 monitor.render(&board);
                 monitor.encode_rgb(&mut rgb);
@@ -290,6 +343,10 @@ fn run() -> Result<(), String> {
                     .map_err(|e| format!("writing RGB frame {frame}: {e}"))?;
             }
         }
+        board
+            .audio
+            .finish()
+            .map_err(|e| format!("finishing WAV: {e}"))?;
         let summary = format!(
             "K2: {} frames, {} cycles, PC=${:06X}",
             board.frames,

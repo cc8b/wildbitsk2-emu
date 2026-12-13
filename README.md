@@ -88,6 +88,23 @@ target/release/k2emu --frames 150 --expect SuperBASIC --text --png build/ready.p
 - [Frame comparisons](docs/frames.md) use `--frames N --rgb-frames` to
   stream every completed screen to a test program as packed RGB24.
 
+### Record audio during a replay
+
+```sh
+target/release/k2emu demo.pgz --frames 600 --keys input.keys --wav replay.wav
+```
+
+`--wav FILE` records the PSG pair and piezo at 48 kHz as signed 16-bit
+stereo PCM. It uses the same mixer as the live window and works in a
+`--no-default-features` build. Each 60 Hz refresh produces 800 stereo
+sample pairs. A change to 70 Hz preserves fractional samples between
+refreshes. Timing follows the emulator's scanline clock.
+
+Use `--frames N` to set the recording length. If `--check-basic` is also
+present, recording begins after the firmware check. Add `--rgb-frames`
+to capture the same interval on the video pipe. Use separate paths for
+the WAV, PNG and all input files. An existing output file is replaced.
+
 ## Hardware coverage
 
 | Component | Current model |
