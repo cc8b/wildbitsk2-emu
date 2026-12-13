@@ -1,0 +1,33 @@
+# Prefer the selected rustup toolchain on systems with multiple Rust installs.
+ifeq ($(strip $(CARGO)$(RUSTC)),)
+RUSTUP_BIN := $(dir $(shell rustup which rustc 2>/dev/null))
+ifneq ($(RUSTUP_BIN),)
+export PATH := $(RUSTUP_BIN):$(PATH)
+endif
+endif
+
+CARGO ?= cargo
+PYTHON ?= python3
+K2EMU := target/release/k2emu
+
+.PHONY: build run firmware test test-basic check
+build:
+	$(CARGO) build --release --locked
+
+firmware:
+	$(PYTHON) -B firmware.py
+
+run: build firmware
+	$(K2EMU)
+
+test:
+	$(PYTHON) -B test_firmware.py
+	$(CARGO) test --release --locked
+
+test-basic: build firmware
+	$(K2EMU) --check-basic --png build/boot.png
+
+check:
+	$(CARGO) fmt --check
+	$(CARGO) clippy --release --locked --all-targets -- -D warnings
+	$(CARGO) test --release --locked --no-default-features

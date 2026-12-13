@@ -1,0 +1,12 @@
+/target/
+/build/
+*.bin
+*.rom
+*.fnt
+*.img
+*.pgz
+*.sd
+__pycache__/
+*.py[cod]
+.DS_Store
+.vscode/

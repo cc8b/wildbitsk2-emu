@@ -1,0 +1,105 @@
+# Wildbits K2 emulator
+
+**k2emu** is a native Rust emulator for the Wildbits K2 in its F256-compatible
+MMU configuration. Use it to boot SuperBASIC, run a bare-metal PGZ program
+or check a program's screen after an exact number of video frames. The windowed
+and headless runners use the same CPU, memory map and peripheral models.
+
+## Boot the K2
+
+Install stable Rust, Git, Make and Python 3. On Linux, the default build
+also uses X11 and ALSA development packages. On Debian or Ubuntu install
+`build-essential pkg-config libx11-dev libasound2-dev`.
+
+```sh
+git clone https://github.com/benjcooley/wildbitsk2-emu.git
+cd wildbitsk2-emu
+make run
+```
+
+At the BASIC prompt, type `PRINT 1234` and press Enter. The keyboard follows
+physical US key positions. Escape goes to the guest. Close the window to exit.
+
+`make run` builds the release executable and runs [firmware.py](firmware.py).
+The first boot downloads only the MMU flash and font from
+[Foenijs](https://www.white-flame.com/foenijs/?model=f256k2). The installer
+checks the size and SHA-256 of each file, reuses verified copies in
+`build/firmware/` and leaves existing files intact if they differ. No
+firmware, fonts or disk images are included in this repository.
+
+To use your own 512 KiB flash image and 2 KiB font, skip the installer.
+
+```sh
+cargo build --release --locked
+target/release/k2emu --flash path/to/flash2.bin --font path/to/f256jr_std-charset.fnt
+```
+
+If you move the binary, set `K2EMU_FIRMWARE` to a directory containing
+`flash2.bin` and `f256jr_std-charset.fnt`. Explicit paths take precedence.
+Build with `--no-default-features` to omit the audio device dependency.
+
+## Run a program
+
+```sh
+target/release/k2emu demo.pgz
+target/release/k2emu demo.pgz --frames 120 --text --png screen.png
+target/release/k2emu --sd card.img
+```
+
+A positional PGZ file starts a **cold load**. This path needs no flash or
+font. The program owns the machine and must supply any required font data,
+display setup, interrupt vectors and native-mode startup. To preload a font,
+add `--font FILE`. Programs that depend on an operating system should boot
+the firmware and load from an SD image instead.
+
+The loader accepts `Z` (24-bit) and `z` (32-bit) address and length fields.
+It checks every SRAM segment before changing RAM. A single zero-length
+record selects an entry inside the loaded data in CPU bank zero. The entry
+must be visible at reset, outside the MMU registers at $0000–$0001 and
+the I/O window at $C000–$DFFF. The CPU starts in its reset emulation mode.
+
+`--sd` mounts a **private in-memory copy** of a raw image made of 512-byte
+sectors. The guest can write to that copy. All changes disappear at exit.
+
+## Reproduce a run
+
+```sh
+make test
+make check
+make test-basic
+target/release/k2emu --frames 150 --expect SuperBASIC --text --png build/ready.png
+```
+
+- `make test` runs the board, CPU integration, device, loader and installer
+  tests with synthetic inputs. It needs no firmware.
+- `make check` runs rustfmt, Clippy and the silent build's tests.
+- `make test-basic` boots the verified firmware, sends `PRINT 1234` through
+  the PS/2 keyboard and checks for a separate result line. Inspect
+  `build/boot.png` for the final screen.
+- `--frames N` runs headless with no window or audio device. `--expect`
+  searches the text plane and returns a failing exit status if the string
+  is absent. `--png` captures the composited video output. `--check-basic`
+  runs the keyboard check first, then any extra frames requested.
+
+## Hardware coverage
+
+| Component | Current model |
+| --- | --- |
+| CPU and bus | [m65c816](https://crates.io/crates/m65c816) CPU core, four MMU tables, four 512 KiB SRAM windows, flash reads and paged I/O |
+| Video | Text, font RAM, palettes, cursor, borders, bitmaps, tilemaps and 64 sprites. The output is 640 × 480 with the 400-line mode centered. |
+| Timing | 6.3 MHz model, 200 clocks per scanline, 525 or 450 lines, frame and line IRQs, interval timers and an emulated RTC |
+| Devices | PS/2 keyboard, SDHC over SPI, DMA fill and copy, arithmetic registers and deterministic random data |
+| Sound | Stereo SN76489 pair, mono routing and piezo output through CPAL |
+
+This is a development emulator. It samples video at frame end, so mid-frame
+palette and layer changes cannot reproduce raster effects. DMA and SPI transfers
+complete synchronously. The real-time clock starts from a fixed date.
+Extended video modes, the integrated keyboard matrix, joystick, mouse,
+SID, OPL and MIDI are outside the current model. Timing-sensitive programs
+still need checks on hardware.
+
+The [F256 programming manual](https://github.com/pweingar/C256jrManual/blob/main/tex/f256jr_ref.pdf)
+and the [K2 memory map](https://f256wiki.wildbitscomputing.com/index.php/Memory_Management)
+describe the register interfaces. Start with [board.rs](src/board.rs) for
+address translation, IRQs and the frame loop, and [main.rs](src/main.rs)
+for the two boot paths. Each device module includes its own regression tests.

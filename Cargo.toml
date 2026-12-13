@@ -1,0 +1,16 @@
+[package]
+name = "k2emu"
+version = "0.1.0"
+edition = "2021"
+description = "Native Rust emulator for the Wildbits K2 MMU configuration"
+publish = false
+
+[dependencies]
+m65c816 = "0.2.4"
+minifb = { version = "0.28", default-features = false, features = ["x11"] }
+png = "0.17"
+cpal = { version = "0.16", optional = true }
+
+[features]
+default = ["sound"]
+sound = ["dep:cpal"]

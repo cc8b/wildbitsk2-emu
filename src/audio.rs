@@ -1,0 +1,543 @@
+//! F256-compatible stereo SN76489 pair. Chapter 8 describes the PSG
+//! ports, chapter 17 the mono/stereo switch and piezo speaker.
+//! https://github.com/pweingar/C256jrManual/blob/main/tex/f256jr_ref.pdf
+//! Only an interactive session calls start(). Headless execution never
+//! probes the host device or spends CPU time synthesizing sound.
+
+#[derive(Default)]
+pub struct Audio {
+    #[cfg(any(feature = "sound", test))]
+    mixer: synth::Mixer,
+    #[cfg(feature = "sound")]
+    device: Option<playback::Output>,
+}
+
+impl Audio {
+    #[cfg(feature = "sound")]
+    pub fn start(&mut self) -> Result<(), String> {
+        if self.device.is_none() {
+            self.device = Some(playback::Output::open()?);
+        }
+        Ok(())
+    }
+
+    #[cfg(not(feature = "sound"))]
+    pub fn start(&mut self) -> Result<(), String> {
+        Err("k2emu was built without the sound feature".into())
+    }
+
+    pub fn write(&mut self, addr: u16, data: u8) {
+        #[cfg(any(feature = "sound", test))]
+        self.mixer.write(addr, data);
+        #[cfg(not(any(feature = "sound", test)))]
+        let _ = (addr, data);
+    }
+
+    pub fn advance(&mut self, cycles: u32) {
+        #[cfg(feature = "sound")]
+        if let Some(output) = &mut self.device {
+            output.advance(&mut self.mixer, cycles);
+        }
+        #[cfg(not(feature = "sound"))]
+        let _ = cycles;
+    }
+}
+
+#[cfg(any(feature = "sound", test))]
+mod synth {
+    // Two decibels of attenuation per step, with 15 reserved for mute.
+    const LEVEL: [f32; 16] = [
+        1.0, 0.794328, 0.630957, 0.501187, 0.398107, 0.316228, 0.251189, 0.199526, 0.158489,
+        0.125893, 0.1, 0.079433, 0.063096, 0.050119, 0.039811, 0.0,
+    ];
+
+    struct Chip {
+        latch: u8,
+        period: [u16; 3],
+        count: [u16; 3],
+        high: [bool; 3],
+        volume: [f32; 4],
+        noise: u8,
+        noise_count: u8,
+        shift: u16,
+    }
+
+    impl Default for Chip {
+        fn default() -> Self {
+            Self {
+                latch: 0,
+                period: [0; 3],
+                count: [1; 3],
+                high: [false; 3],
+                volume: [0.0; 4],
+                noise: 0,
+                noise_count: 32,
+                shift: 0x4000,
+            }
+        }
+    }
+
+    impl Chip {
+        fn write(&mut self, data: u8) {
+            let latch = data & 0x80 != 0;
+            if latch {
+                self.latch = (data >> 4) & 7;
+            }
+            let voice = (self.latch >> 1) as usize;
+            if self.latch & 1 != 0 {
+                self.volume[voice] = LEVEL[(data & 15) as usize];
+            } else if voice == 3 {
+                self.noise = data & 7;
+                self.noise_count = 32u8 << (data & 3).min(2);
+                self.shift = 0x4000;
+            } else if latch {
+                self.period[voice] = (self.period[voice] & 0x3f0) | u16::from(data & 15);
+            } else {
+                self.period[voice] = (self.period[voice] & 15) | (u16::from(data & 63) << 4);
+            }
+        }
+
+        // One clock after the PSG's divide-by-16 prescaler. Each reload
+        // toggles the pin, so a full cycle takes 32 × period input clocks.
+        fn tick(&mut self) {
+            let mut rising = false;
+            for i in 0..3 {
+                self.count[i] -= 1;
+                if self.count[i] == 0 {
+                    self.count[i] = if self.period[i] == 0 {
+                        1024
+                    } else {
+                        self.period[i]
+                    };
+                    self.high[i] = !self.high[i];
+                    if i == 2 {
+                        rising = self.high[i];
+                    }
+                }
+            }
+
+            let rate = self.noise & 3;
+            if rate == 3 {
+                if !rising {
+                    return;
+                }
+            } else {
+                self.noise_count -= 1;
+                if self.noise_count != 0 {
+                    return;
+                }
+                self.noise_count = 32 << rate;
+            }
+
+            // TI 15-bit noise register. Periodic mode recirculates bit
+            // zero, white noise feeds back the exclusive OR of bits 0/1.
+            let mut feedback = self.shift;
+            if self.noise & 4 != 0 {
+                feedback ^= self.shift >> 1;
+            }
+            self.shift = (self.shift >> 1) | ((feedback & 1) << 14);
+        }
+
+        fn level(&self) -> f32 {
+            let mut sum = 0.0;
+            for i in 0..3 {
+                sum += if self.high[i] {
+                    self.volume[i]
+                } else {
+                    -self.volume[i]
+                };
+            }
+            sum += if self.shift & 1 != 0 {
+                self.volume[3]
+            } else {
+                -self.volume[3]
+            };
+            sum * 0.18
+        }
+    }
+
+    #[derive(Default)]
+    pub(super) struct Mixer {
+        left: Chip,
+        right: Chip,
+        stereo: bool,
+        buzzer: bool,
+    }
+
+    impl Mixer {
+        pub(super) fn write(&mut self, addr: u16, data: u8) {
+            match addr {
+                0xd600 => self.left.write(data),
+                0xd608 => {
+                    self.left.write(data);
+                    self.right.write(data);
+                }
+                0xd610 => self.right.write(data),
+                0xd6a0 => self.buzzer = data & 16 != 0,
+                0xd6a1 => self.stereo = data & 4 != 0,
+                _ => {}
+            }
+        }
+
+        fn levels(&self) -> [f32; 2] {
+            let left = self.left.level();
+            let right = self.right.level();
+            let buzz = if self.buzzer { 0.12 } else { 0.0 };
+            if self.stereo {
+                [left + buzz, right + buzz]
+            } else {
+                [(left + right) * 0.5 + buzz; 2]
+            }
+        }
+    }
+
+    // Integer time units put CPU writes, PSG edges and host samples on
+    // one timeline. Divide both clocks by their GCD to keep counters small.
+    const CPU_HZ: u64 = 6_300_000;
+    const PSG_HZ: u64 = 3_579_500;
+    const GCD: u64 = 500;
+    const SAMPLE: u64 = CPU_HZ * (PSG_HZ / GCD);
+
+    pub(super) struct Clock {
+        cpu_cycle: u64,
+        chip_tick: u64,
+        chip_left: u64,
+        sample_left: u64,
+        area: [f64; 2],
+        dc: [f32; 2],
+        filter: f32,
+    }
+
+    impl Clock {
+        pub(super) fn new(rate: u32) -> Self {
+            let chip_tick = (CPU_HZ / GCD) * 16 * u64::from(rate);
+            Self {
+                cpu_cycle: (PSG_HZ / GCD) * u64::from(rate),
+                chip_tick,
+                chip_left: chip_tick,
+                sample_left: SAMPLE,
+                area: [0.0; 2],
+                dc: [0.0; 2],
+                filter: 1.0 - (-std::f32::consts::TAU * 12.0 / rate as f32).exp(),
+            }
+        }
+
+        // Integrate the actual high and low times within each sample.
+        // Preserve fractions at scanline boundaries and after port writes.
+        pub(super) fn advance(
+            &mut self,
+            mixer: &mut Mixer,
+            cycles: u32,
+            mut emit: impl FnMut([f32; 2]),
+        ) {
+            let mut left = u64::from(cycles) * self.cpu_cycle;
+            while left > 0 {
+                let span = left.min(self.chip_left).min(self.sample_left);
+                for (value, area) in mixer.levels().into_iter().zip(&mut self.area) {
+                    *area += f64::from(value) * span as f64;
+                }
+                left -= span;
+                self.chip_left -= span;
+                self.sample_left -= span;
+                if self.chip_left == 0 {
+                    mixer.left.tick();
+                    mixer.right.tick();
+                    self.chip_left = self.chip_tick;
+                }
+                if self.sample_left == 0 {
+                    let mut sample = [0.0; 2];
+                    for (i, channel) in sample.iter_mut().enumerate() {
+                        // AC coupling removes the steady offset of periodic
+                        // noise and lets the one-bit buzzer settle to silence.
+                        let value = (self.area[i] / SAMPLE as f64) as f32;
+                        self.dc[i] += self.filter * (value - self.dc[i]);
+                        *channel = (value - self.dc[i]).clamp(-1.0, 1.0);
+                    }
+                    emit(sample);
+                    self.area = [0.0; 2];
+                    self.sample_left = SAMPLE;
+                }
+            }
+        }
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn broadcast_writes_obey_each_chips_own_latch() {
+            let mut mixer = Mixer::default();
+            assert_eq!(mixer.levels(), [0.0; 2]);
+            mixer.write(0xd600, 0x8a);
+            mixer.write(0xd610, 0xc5);
+            mixer.write(0xd608, 0x35);
+            assert_eq!(mixer.left.period, [0x35a, 0, 0]);
+            assert_eq!(mixer.right.period, [0, 0, 0x355]);
+            mixer.write(0xd608, 0xb0);
+            assert_eq!(mixer.levels(), [-0.18; 2]);
+            mixer.write(0xd608, 0xbf);
+            assert_eq!(mixer.levels(), [0.0; 2]);
+        }
+
+        #[test]
+        fn stereo_switch_volume_and_buzzer() {
+            let mut mixer = Mixer::default();
+            mixer.write(0xd600, 0x90);
+            assert_eq!(mixer.levels(), [-0.09; 2]);
+            mixer.write(0xd6a1, 4);
+            assert_eq!(mixer.levels(), [-0.18, 0.0]);
+            mixer.write(0xd600, 0x9a);
+            assert!((mixer.levels()[0] + 0.018).abs() < 1.0e-6);
+            mixer.write(0xd600, 0x9f);
+            mixer.write(0xd6a0, 0x10);
+            assert_eq!(mixer.levels(), [0.12; 2]);
+            mixer.write(0xd6a0, 0x80);
+            assert_eq!(mixer.levels(), [0.0; 2]);
+        }
+
+        #[test]
+        fn ten_bit_tone_divider_reloads_at_the_toggle() {
+            for period in 0u16..1024 {
+                let mut psg = Chip::default();
+                psg.write(0x80 | (period as u8 & 15));
+                psg.write((period >> 4) as u8);
+                psg.tick();
+                let length = if period == 0 { 1024 } else { period };
+                for _ in 1..length {
+                    psg.tick();
+                    assert!(psg.high[0]);
+                }
+                psg.tick();
+                assert!(!psg.high[0]);
+            }
+        }
+
+        #[test]
+        fn fixed_and_tone_clocked_noise_shift_at_the_expected_edges() {
+            for rate in 0u8..3 {
+                let mut psg = Chip::default();
+                psg.write(0xe0 | rate);
+                let ticks = 32 << rate;
+                for _ in 1..ticks {
+                    psg.tick();
+                    assert_eq!(psg.shift, 0x4000);
+                }
+                psg.tick();
+                assert_eq!(psg.shift, 0x2000);
+                for _ in 0..14 * ticks {
+                    psg.tick();
+                }
+                assert_eq!(psg.shift, 0x4000);
+                psg.write(0xe4 | rate);
+                for _ in 0..15 * ticks {
+                    psg.tick();
+                }
+                assert_ne!(psg.shift, 0x4000);
+            }
+            let mut psg = Chip::default();
+            psg.write(0xc4);
+            psg.write(0xe3);
+            psg.tick();
+            for _ in 0..7 {
+                psg.tick();
+                assert_eq!(psg.shift, 0x2000);
+            }
+            psg.tick();
+            assert_eq!(psg.shift, 0x1000);
+        }
+
+        #[test]
+        fn one_second_at_both_host_rates_preserves_pitch_and_stereo() {
+            for rate in [44100, 48000] {
+                let mut mixer = Mixer::default();
+                let mut clock = Clock::new(rate);
+                mixer.write(0xd6a1, 4);
+                // Period 254 gives about 440.39 Hz.
+                for byte in [0x8e, 0x0f, 0x90] {
+                    mixer.write(0xd600, byte);
+                }
+                let mut count = 0;
+                let mut edges = 0;
+                let mut previous = 0.0;
+                for _ in 0..60 * 525 {
+                    clock.advance(&mut mixer, 200, |[left, right]| {
+                        assert_eq!(right, 0.0);
+                        assert!(left.abs() < 0.25);
+                        count += 1;
+                        if previous < 0.0 && left >= 0.0 {
+                            edges += 1;
+                        }
+                        previous = left;
+                    });
+                }
+                assert_eq!(count, rate);
+                assert_eq!(edges, 440);
+            }
+        }
+
+        #[test]
+        fn scanline_boundaries_preserve_incomplete_samples() {
+            fn render(chunk: u32) -> Vec<[f32; 2]> {
+                let mut clock = Clock::new(48_000);
+                let mut mixer = Mixer::default();
+                let mut samples = Vec::new();
+                for byte in [0x86, 0x02, 0x90, 0xe4, 0xf0] {
+                    mixer.write(0xd608, byte);
+                }
+                for _ in 0..105000 / chunk {
+                    clock.advance(&mut mixer, chunk, |pair| samples.push(pair));
+                }
+                samples
+            }
+            let frame = render(105000);
+            let lines = render(200);
+            assert_eq!(lines.len(), 800);
+            for (a, b) in frame.iter().zip(lines) {
+                assert!((a[0] - b[0]).abs() < 1.0e-6);
+                assert_eq!(b[0], b[1]);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "sound")]
+mod playback {
+    use super::synth::{Clock, Mixer};
+    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+    use cpal::{Device, FromSample, SampleFormat, SizedSample, Stream, StreamConfig};
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    // Single producer, single consumer. Never wait for the device or
+    // allocate on the audio thread. Publish both channels together.
+    struct Queue {
+        data: Vec<[AtomicU32; 2]>,
+        read: AtomicUsize,
+        write: AtomicUsize,
+    }
+
+    impl Queue {
+        fn new(capacity: usize) -> Self {
+            Self {
+                data: (0..=capacity)
+                    .map(|_| [AtomicU32::new(0), AtomicU32::new(0)])
+                    .collect(),
+                read: AtomicUsize::new(0),
+                write: AtomicUsize::new(0),
+            }
+        }
+
+        fn push(&self, sample: [f32; 2]) {
+            let i = self.write.load(Ordering::Relaxed);
+            let next = (i + 1) % self.data.len();
+            if next == self.read.load(Ordering::Acquire) {
+                return;
+            }
+            for (cell, value) in self.data[i].iter().zip(sample) {
+                cell.store(value.to_bits(), Ordering::Relaxed);
+            }
+            self.write.store(next, Ordering::Release);
+        }
+
+        fn pop(&self) -> Option<[f32; 2]> {
+            let i = self.read.load(Ordering::Relaxed);
+            if i == self.write.load(Ordering::Acquire) {
+                return None;
+            }
+            let pair =
+                std::array::from_fn(|ch| f32::from_bits(self.data[i][ch].load(Ordering::Relaxed)));
+            self.read
+                .store((i + 1) % self.data.len(), Ordering::Release);
+            Some(pair)
+        }
+    }
+
+    pub(super) struct Output {
+        _stream: Stream,
+        queue: Arc<Queue>,
+        clock: Clock,
+    }
+
+    impl Output {
+        pub(super) fn open() -> Result<Self, String> {
+            let device = cpal::default_host()
+                .default_output_device()
+                .ok_or("no default audio output")?;
+            let supported = device.default_output_config().map_err(|e| e.to_string())?;
+            let config = supported.config();
+            let rate = config.sample_rate.0;
+            if config.channels == 0 || rate == 0 {
+                return Err("invalid audio output configuration".into());
+            }
+            let queue = Arc::new(Queue::new(rate as usize / 12));
+            // Two video frames of headroom for the host event loop.
+            for _ in 0..rate / 30 {
+                queue.push([0.0; 2]);
+            }
+            let sink = queue.clone();
+            let stream = match supported.sample_format() {
+                SampleFormat::F32 => stream::<f32>(&device, &config, sink),
+                SampleFormat::I16 => stream::<i16>(&device, &config, sink),
+                SampleFormat::I24 => stream::<cpal::I24>(&device, &config, sink),
+                SampleFormat::I32 => stream::<i32>(&device, &config, sink),
+                SampleFormat::U16 => stream::<u16>(&device, &config, sink),
+                SampleFormat::F64 => stream::<f64>(&device, &config, sink),
+                format => return Err(format!("unsupported audio sample format {format}")),
+            }
+            .map_err(|e| e.to_string())?;
+            stream.play().map_err(|e| e.to_string())?;
+            Ok(Self {
+                _stream: stream,
+                queue,
+                clock: Clock::new(rate),
+            })
+        }
+
+        pub(super) fn advance(&mut self, mixer: &mut Mixer, cycles: u32) {
+            self.clock
+                .advance(mixer, cycles, |pair| self.queue.push(pair));
+        }
+    }
+
+    fn stream<T: SizedSample + FromSample<f32>>(
+        device: &Device,
+        config: &StreamConfig,
+        queue: Arc<Queue>,
+    ) -> Result<Stream, cpal::BuildStreamError> {
+        let channels = config.channels as usize;
+        let mut last = [0.0f32; 2];
+        device.build_output_stream(
+            config,
+            move |buffer: &mut [T], _| {
+                for frame in buffer.chunks_exact_mut(channels) {
+                    // Fade a missed block to silence rather than holding
+                    // a nonzero sample when the host window is dragged.
+                    last = queue.pop().unwrap_or_else(|| last.map(|v| v * 0.95));
+                    if channels == 1 {
+                        frame[0] = T::from_sample((last[0] + last[1]) * 0.5);
+                    } else {
+                        frame[0] = T::from_sample(last[0]);
+                        frame[1] = T::from_sample(last[1]);
+                        frame[2..].fill(T::from_sample(0.0));
+                    }
+                }
+            },
+            |e| eprintln!("k2emu audio output failed: {e}"),
+            None,
+        )
+    }
+
+    #[test]
+    fn queue_wraps_without_tearing_or_blocking_on_overrun() {
+        let queue = Queue::new(2);
+        assert_eq!(queue.pop(), None);
+        queue.push([0.25, 0.75]);
+        queue.push([0.5, 0.125]);
+        queue.push([1.0, 1.0]); // Queue full
+        assert_eq!(queue.pop(), Some([0.25, 0.75]));
+        queue.push([-0.75, 0.25]);
+        assert_eq!(queue.pop(), Some([0.5, 0.125]));
+        assert_eq!(queue.pop(), Some([-0.75, 0.25]));
+        assert_eq!(queue.pop(), None);
+    }
+}
