@@ -27,6 +27,16 @@ impl Audio {
         Err("k2emu was built without the sound feature".into())
     }
 
+    /// Pace the interactive machine against the actual sound device. A
+    /// relative sleep after every video frame accumulates scheduling jitter
+    /// until the device runs out of samples, even on a fast computer.
+    pub fn pace(&self) {
+        #[cfg(feature = "sound")]
+        if let Some(device) = &self.device {
+            device.pace();
+        }
+    }
+
     pub fn write(&mut self, addr: u16, data: u8) {
         self.mixer.write(addr, data);
     }
@@ -424,6 +434,7 @@ mod playback {
     use cpal::{Device, FromSample, SampleFormat, SizedSample, Stream, StreamConfig};
     use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::time::Duration;
 
     // Single producer, single consumer. Never wait for the device or
     // allocate on the audio thread. Publish both channels together.
@@ -442,6 +453,14 @@ mod playback {
                 read: AtomicUsize::new(0),
                 write: AtomicUsize::new(0),
             }
+        }
+
+        // Called only by the producer. The consumer can advance the read
+        // index while we sleep. A late wake shortens the next wait.
+        fn queued(&self) -> usize {
+            let write = self.write.load(Ordering::Relaxed);
+            let read = self.read.load(Ordering::Acquire);
+            (write + self.data.len() - read) % self.data.len()
         }
 
         fn push(&self, sample: [f32; 2]) {
@@ -469,8 +488,20 @@ mod playback {
         }
     }
 
+    const fn reserve(rate: u32) -> usize {
+        (rate / 24) as usize
+    }
+
+    // Wait only for samples above the 42 ms reserve. Bound a single
+    // sleep so a disconnected device cannot block the window event loop.
+    fn frame_delay(queued: usize, rate: u32) -> Duration {
+        let extra = queued.saturating_sub(reserve(rate));
+        Duration::from_secs_f64((extra as f64 / f64::from(rate)).min(0.020))
+    }
+
     pub(super) struct Output {
         _stream: Stream,
+        rate: u32,
         queue: Arc<Queue>,
         clock: Clock,
     }
@@ -487,8 +518,8 @@ mod playback {
                 return Err("invalid audio output configuration".into());
             }
             let queue = Arc::new(Queue::new(rate as usize / 12));
-            // Two video frames of headroom for the host event loop.
-            for _ in 0..rate / 30 {
+            // Prefill the same reserve used by the playback clock.
+            for _ in 0..reserve(rate) {
                 queue.push([0.0; 2]);
             }
             let sink = queue.clone();
@@ -505,9 +536,17 @@ mod playback {
             stream.play().map_err(|e| e.to_string())?;
             Ok(Self {
                 _stream: stream,
+                rate,
                 queue,
                 clock: Clock::new(rate),
             })
+        }
+
+        pub(super) fn pace(&self) {
+            let delay = frame_delay(self.queue.queued(), self.rate);
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
         }
 
         pub(super) fn advance(&mut self, mixer: &mut Mixer, cycles: u32) {
@@ -545,14 +584,36 @@ mod playback {
     }
 
     #[test]
+    fn late_wakes_do_not_drain_the_device() {
+        for rate in [44100u32, 48000] {
+            let mut queued = reserve(rate);
+            for frame in 0..1200 {
+                // Switch from 60 to 70 Hz. Model typical oversleep and
+                // a longer scheduling delay on every thirtieth refresh.
+                let hz = if frame < 600 { 60 } else { 70 };
+                let delay = frame_delay(queued, rate);
+                let consumed = (delay.as_secs_f64() * f64::from(rate)).round() as usize
+                    + if frame % 30 == 0 { 550 } else { 140 };
+                assert!(queued >= consumed);
+                queued = queued - consumed + (rate / hz) as usize;
+                assert!(queued < (rate / 12) as usize);
+            }
+            assert_eq!(frame_delay(0, rate), Duration::ZERO);
+            assert_eq!(frame_delay(rate as usize, rate), Duration::from_millis(20));
+        }
+    }
+
+    #[test]
     fn queue_wraps_without_tearing_or_blocking_on_overrun() {
         let queue = Queue::new(2);
         assert_eq!(queue.pop(), None);
         queue.push([0.25, 0.75]);
         queue.push([0.5, 0.125]);
         queue.push([1.0, 1.0]); // Queue full
+        assert_eq!(queue.queued(), 2);
         assert_eq!(queue.pop(), Some([0.25, 0.75]));
         queue.push([-0.75, 0.25]);
+        assert_eq!(queue.queued(), 2);
         assert_eq!(queue.pop(), Some([0.5, 0.125]));
         assert_eq!(queue.pop(), Some([-0.75, 0.25]));
         assert_eq!(queue.pop(), None);

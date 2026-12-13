@@ -280,13 +280,22 @@ fn play(board: &mut Board, cpu: &mut Cpu, monitor: &mut Monitor) -> Result<(), S
         },
     )
     .map_err(|e| e.to_string())?;
-    if let Err(error) = board.audio.start() {
-        eprintln!("Playing without sound ({error})");
-    }
+    let audio_clock = match board.audio.start() {
+        Ok(()) => {
+            window.set_target_fps(0);
+            true
+        }
+        Err(error) => {
+            eprintln!("Playing without sound ({error})");
+            false
+        }
+    };
     let mut rate = 0;
     while window.is_open() {
         let hz = if board.io[0x1001] & 1 != 0 { 70 } else { 60 };
-        if rate != hz {
+        if audio_clock {
+            board.audio.pace();
+        } else if rate != hz {
             window.set_target_fps(hz);
             rate = hz;
         }

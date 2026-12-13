@@ -88,6 +88,13 @@ target/release/k2emu --frames 150 --expect SuperBASIC --text --png build/ready.p
 - [Frame comparisons](docs/frames.md) use `--frames N --rgb-frames` to
   stream every completed screen to a test program as packed RGB24.
 
+### Live sound
+
+The audio device sets the pace while you play. The emulator keeps about
+42 ms of samples in reserve. When the window takes longer to draw, the
+next wait gets shorter so late frames do not gradually empty the queue.
+If the audio device cannot open, the display timer runs at 60 or 70 Hz.
+
 ### Record audio during a replay
 
 ```sh
