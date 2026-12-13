@@ -43,6 +43,7 @@ Build with `--no-default-features` to omit the audio device dependency.
 ```sh
 target/release/k2emu demo.pgz
 target/release/k2emu demo.pgz --frames 120 --text --png screen.png
+target/release/k2emu demo.pgz --rotate right
 target/release/k2emu --sd card.img
 ```
 
@@ -80,6 +81,12 @@ target/release/k2emu --frames 150 --expect SuperBASIC --text --png build/ready.p
   searches the text plane and returns a failing exit status if the string
   is absent. `--png` captures the composited video output. `--check-basic`
   runs the keyboard check first, then any extra frames requested.
+- [Keyboard replays](docs/keys.md) send a sequence of key presses and
+  releases at fixed refreshes with `--frames N --keys input.keys`.
+- [Portrait monitors](docs/rotate.md) use `--rotate right` or
+  `--rotate left` for the window, PNG and video stream.
+- [Frame comparisons](docs/frames.md) use `--frames N --rgb-frames` to
+  stream every completed screen to a test program as packed RGB24.
 
 ## Hardware coverage
 

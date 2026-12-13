@@ -1,0 +1,144 @@
+//! Headless key transitions. The guest sees the same PS/2 controller and
+//! scan codes as it would when a window supplies the key events.
+use crate::keyboard::Keyboard;
+use minifb::Key;
+use std::{collections::VecDeque, fs, path::Path};
+
+struct Event {
+    frame: u64,
+    key: Key,
+    pressed: bool,
+}
+
+#[derive(Default)]
+pub struct Replay(VecDeque<Event>);
+
+impl Replay {
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        Self::parse(&text).map_err(|e| format!("{}:{e}", path.display()))
+    }
+
+    fn parse(text: &str) -> Result<Self, String> {
+        let mut events = VecDeque::new();
+        let mut previous = 0;
+        for (line, source) in text.lines().enumerate() {
+            let source = source.split_once('#').map_or(source, |(s, _)| s).trim();
+            if source.is_empty() {
+                continue;
+            }
+            let error = |reason: &str| format!("{}: {reason} in {source:?}", line + 1);
+            let mut fields = source.split_ascii_whitespace();
+            let (Some(frame), Some(name), Some(action), None) =
+                (fields.next(), fields.next(), fields.next(), fields.next())
+            else {
+                return Err(error("expected FRAME KEY down|up"));
+            };
+            let frame = frame.parse::<u64>().map_err(|_| error("invalid frame"))?;
+            if frame < previous {
+                return Err(error("frames must be in chronological order"));
+            }
+            previous = frame;
+            let key = key(name).ok_or_else(|| error("unknown key"))?;
+            let pressed = match action {
+                "down" => true,
+                "up" => false,
+                _ => return Err(error("expected down or up")),
+            };
+            events.push_back(Event {
+                frame,
+                key,
+                pressed,
+            });
+        }
+        Ok(Self(events))
+    }
+
+    pub fn inject(&mut self, frame: u64, keyboard: &mut Keyboard) {
+        while let Some(event) = self.0.pop_front_if(|event| event.frame == frame) {
+            keyboard.key(event.key, event.pressed);
+        }
+    }
+}
+
+fn key(name: &str) -> Option<Key> {
+    use Key::*;
+    const DIGITS: [Key; 10] = [Key0, Key1, Key2, Key3, Key4, Key5, Key6, Key7, Key8, Key9];
+    const LETTERS: [Key; 26] = [
+        A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, S, T, U, V, W, X, Y, Z,
+    ];
+    Some(match name.to_ascii_lowercase().as_bytes() {
+        [c @ b'0'..=b'9'] => DIGITS[(c - b'0') as usize],
+        [c @ b'a'..=b'z'] => LETTERS[(c - b'a') as usize],
+        b"left" => Left,
+        b"right" => Right,
+        b"up" => Up,
+        b"down" => Down,
+        b"space" => Space,
+        b"enter" => Enter,
+        b"escape" => Escape,
+        b"backspace" => Backspace,
+        b"tab" => Tab,
+        b"leftshift" => LeftShift,
+        b"rightshift" => RightShift,
+        b"leftctrl" => LeftCtrl,
+        b"rightctrl" => RightCtrl,
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn expect_bytes(keyboard: &mut Keyboard, bytes: &[u8]) {
+        for &byte in bytes {
+            assert_eq!(keyboard.read(0xd642), Some(byte));
+        }
+        assert!(!keyboard.irq_pending());
+    }
+
+    #[test]
+    fn holds_and_releases_use_the_guest_ps2_queue() {
+        let mut replay = Replay::parse(
+            "# Start\r\n0 5 down\n1 5 up\n1 1 down\n2 1 up\n\n\
+             3 RIGHT down  # Hold direction\n3 Space down\n5 Space up\n6 Right up",
+        )
+        .unwrap();
+        let mut k = Keyboard::default();
+        let expected: &[&[u8]] = &[
+            &[0x2e],
+            &[0xf0, 0x2e, 0x16],
+            &[0xf0, 0x16],
+            &[0xe0, 0x74, 0x29],
+            &[], // Held keys do not generate automatic repeats.
+            &[0xf0, 0x29],
+            &[0xe0, 0xf0, 0x74],
+            &[],
+        ];
+        for (frame, bytes) in expected.iter().enumerate() {
+            replay.inject(frame as u64, &mut k);
+            expect_bytes(&mut k, bytes);
+        }
+    }
+
+    #[test]
+    fn invalid_input_includes_the_source_line() {
+        for invalid in [
+            "1 5 down", // Time would go backwards.
+            "3 space tap",
+            "3 missing down",
+            "3 1",
+            "3 up down extra",
+            "-1 2 up",
+            "18446744073709551616 2 up",
+        ] {
+            let result = Replay::parse(&format!("\n2 R down\n{invalid}"));
+            let Err(message) = result else {
+                panic!("accepted {invalid:?}");
+            };
+            assert!(message.starts_with("3: "), "{message}");
+            assert!(message.contains(invalid), "{message}");
+        }
+    }
+}

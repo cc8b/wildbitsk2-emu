@@ -3,7 +3,9 @@
 mod audio;
 mod board;
 mod keyboard;
+mod monitor;
 mod pgz;
+mod replay;
 mod sd;
 mod time;
 mod video;
@@ -11,23 +13,27 @@ mod video;
 use board::Board;
 use m65c816::Cpu;
 use minifb::{Key, KeyRepeat, ScaleMode, Window, WindowOptions};
+use monitor::{Monitor, Rotation};
 use std::{
     env, fs,
-    io::BufWriter,
+    io::{self, BufWriter, Write},
     path::{Path, PathBuf},
     process::ExitCode,
 };
-use video::{HEIGHT, WIDTH};
 
 const HELP: &str = "k2emu [PROGRAM.pgz] [--flash FILE] [--font FILE] [--sd IMAGE]
-       [--frames N] [--text] [--png FILE] [--expect TEXT] [--check-basic]
+       [--frames N] [--keys FILE] [--text] [--png FILE] [--rotate right|left]
+       [--expect TEXT] [--check-basic] [--rgb-frames]
 
 Boot the Wildbits K2 MMU firmware, or cold-load a standalone PGZ.
 --flash FILE    Boot a local 512 KiB MMU flash image
 --font FILE     Use a local 2 KiB 8x8 text font
 --frames N      Run headless and stop after N screen refreshes
+--keys FILE     Before each frame, replay PS/2 events (e.g. 0 Left down)
 --text          Print the final text plane
 --png FILE      Save the final screen
+--rgb-frames    With --frames, stream every frame as RGB24 to stdout
+--rotate DIR    Turn the display and image outputs 90 degrees right or left
 --expect TEXT   Check a substring of the text plane
 --check-basic   Boot, type PRINT 1234 via PS/2 and check the output
 --sd IMAGE      Mount a private in-memory copy of a raw SD card
@@ -41,7 +47,10 @@ struct Options {
     font: Option<PathBuf>,
     sd: Option<PathBuf>,
     frames: Option<u64>,
+    keys: Option<PathBuf>,
     png: Option<PathBuf>,
+    rgb_frames: bool,
+    rotation: Rotation,
     expect: Option<String>,
     text: bool,
     check_basic: bool,
@@ -57,7 +66,16 @@ fn options() -> Result<Options, String> {
             "--font" => opt.font = Some(next()?.into()),
             "--sd" => opt.sd = Some(next()?.into()),
             "--png" => opt.png = Some(next()?.into()),
+            "--rgb-frames" => opt.rgb_frames = true,
+            "--rotate" => {
+                opt.rotation = match next()?.as_str() {
+                    "right" => Rotation::Right,
+                    "left" => Rotation::Left,
+                    _ => return Err("--rotate expects right or left".into()),
+                }
+            }
             "--frames" => opt.frames = Some(next()?.parse().map_err(|_| "invalid frame count")?),
+            "--keys" => opt.keys = Some(next()?.into()),
             "--text" => opt.text = true,
             "--expect" => opt.expect = Some(next()?),
             "--check-basic" => opt.check_basic = true,
@@ -65,8 +83,17 @@ fn options() -> Result<Options, String> {
             _ => return Err(format!("unexpected argument {arg}")),
         }
     }
+    if opt.rgb_frames && opt.frames.is_none() {
+        return Err("--rgb-frames requires --frames N".into());
+    }
+    if opt.rgb_frames && (opt.text || opt.check_basic) {
+        return Err("--rgb-frames cannot be combined with --text or --check-basic".into());
+    }
     if opt.program.is_some() && (opt.flash.is_some() || opt.check_basic) {
         return Err("PGZ cold load and firmware boot are separate modes".into());
+    }
+    if opt.keys.is_some() && opt.frames.is_none() {
+        return Err("--keys requires --frames N".into());
     }
     Ok(opt)
 }
@@ -146,17 +173,13 @@ fn screen(board: &Board) -> String {
     text.trim_end().to_string()
 }
 
-fn screenshot(path: &Path, pixels: &[u32]) -> Result<(), String> {
+fn screenshot(path: &Path, (width, height): (usize, usize), rgb: &[u8]) -> Result<(), String> {
     let file = fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut enc = png::Encoder::new(BufWriter::new(file), WIDTH as u32, HEIGHT as u32);
+    let mut enc = png::Encoder::new(BufWriter::new(file), width as u32, height as u32);
     enc.set_color(png::ColorType::Rgb);
     enc.set_depth(png::BitDepth::Eight);
     let mut png = enc.write_header().map_err(|e| e.to_string())?;
-    let mut rgb = Vec::with_capacity(3 * pixels.len());
-    for color in pixels {
-        rgb.extend_from_slice(&color.to_be_bytes()[1..]);
-    }
-    png.write_image_data(&rgb).map_err(|e| e.to_string())?;
+    png.write_image_data(rgb).map_err(|e| e.to_string())?;
     png.finish().map_err(|e| e.to_string())
 }
 
@@ -201,11 +224,12 @@ fn check_basic(board: &mut Board, cpu: &mut Cpu) -> Result<(), String> {
     Ok(())
 }
 
-fn play(board: &mut Board, cpu: &mut Cpu, pixels: &mut [u32]) -> Result<(), String> {
+fn play(board: &mut Board, cpu: &mut Cpu, monitor: &mut Monitor) -> Result<(), String> {
+    let (width, height) = monitor.dimensions();
     let mut window = Window::new(
         "Wildbits K2  |  65816 MMU",
-        WIDTH,
-        HEIGHT,
+        width,
+        height,
         WindowOptions {
             resize: true,
             scale_mode: ScaleMode::AspectRatioStretch,
@@ -230,9 +254,9 @@ fn play(board: &mut Board, cpu: &mut Cpu, pixels: &mut [u32]) -> Result<(), Stri
             board.keyboard.key(key, false);
         }
         board.frame(cpu);
-        video::render(&board.io, &board.ram, board.frames, pixels);
+        monitor.render(board);
         window
-            .update_with_buffer(pixels, WIDTH, HEIGHT)
+            .update_with_buffer(monitor.pixels(), width, height)
             .map_err(|e| e.to_string())?;
     }
     Ok(())
@@ -240,30 +264,57 @@ fn play(board: &mut Board, cpu: &mut Cpu, pixels: &mut [u32]) -> Result<(), Stri
 
 fn run() -> Result<(), String> {
     let opt = options()?;
+    let mut replay = opt
+        .keys
+        .as_deref()
+        .map(replay::Replay::load)
+        .transpose()?
+        .unwrap_or_default();
     let (mut board, mut cpu) = boot(&opt)?;
-    let mut pixels = vec![0u32; WIDTH * HEIGHT];
+    let mut monitor = Monitor::new(opt.rotation);
+    let mut rgb = Vec::new();
     if opt.check_basic {
         check_basic(&mut board, &mut cpu)?;
     }
     if opt.frames.is_some() || opt.check_basic {
-        for _ in 0..opt.frames.unwrap_or(0) {
+        let mut stream = opt.rgb_frames.then(|| io::stdout().lock());
+        for frame in 0..opt.frames.unwrap_or(0) {
+            replay.inject(frame, &mut board.keyboard);
             board.frame(&mut cpu);
+            if let Some(out) = &mut stream {
+                monitor.render(&board);
+                monitor.encode_rgb(&mut rgb);
+                // Make each whole frame available to a waiting pipe reader.
+                out.write_all(&rgb)
+                    .and_then(|()| out.flush())
+                    .map_err(|e| format!("writing RGB frame {frame}: {e}"))?;
+            }
         }
-        video::render(&board.io, &board.ram, board.frames, &mut pixels);
-        println!(
+        let summary = format!(
             "K2: {} frames, {} cycles, PC=${:06X}",
             board.frames,
             cpu.cycles,
             cpu.regs.pc24()
         );
+        if opt.rgb_frames {
+            eprintln!("{summary}");
+        } else {
+            println!("{summary}");
+        }
+        if rgb.is_empty() && opt.png.is_some() {
+            monitor.render(&board);
+        }
     } else {
-        play(&mut board, &mut cpu, &mut pixels)?;
+        play(&mut board, &mut cpu, &mut monitor)?;
     }
     if opt.text {
         println!("{}", screen(&board));
     }
     if let Some(path) = &opt.png {
-        screenshot(path, &pixels)?;
+        if rgb.is_empty() {
+            monitor.encode_rgb(&mut rgb);
+        }
+        screenshot(path, monitor.dimensions(), &rgb)?;
     }
     if let Some(expected) = &opt.expect {
         if !screen(&board).contains(expected) {

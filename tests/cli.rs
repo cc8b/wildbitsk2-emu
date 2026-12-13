@@ -84,9 +84,19 @@ fn program(width: usize) -> Vec<u8> {
 
 #[test]
 fn cold_boot_prints_the_guest_text_and_writes_an_rgb_screenshot() {
+    check_screen(&[], 640, 480, 0, 0);
+}
+
+#[test]
+fn turning_the_monitor_moves_the_top_left_dot_but_preserves_guest_text_and_time() {
+    check_screen(&["--rotate", "right"], 480, 640, 478, 0);
+    check_screen(&["--rotate", "left"], 480, 640, 0, 638);
+}
+
+fn check_screen(rotation: &[&str], width: usize, height: usize, x: usize, y: usize) {
     let dir = WorkDir::new();
     fs::write(dir.0.join("boot.pgz"), program(3)).unwrap();
-    let output = dir.run(&[
+    let mut args = vec![
         "boot.pgz",
         "--frames",
         "1",
@@ -95,7 +105,9 @@ fn cold_boot_prints_the_guest_text_and_writes_an_rgb_screenshot() {
         "K2\n OK",
         "--png",
         "screen.png",
-    ]);
+    ];
+    args.extend_from_slice(rotation);
+    let output = dir.run(&args);
     assert!(output.status.success(), "{output:?}");
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(
@@ -108,17 +120,87 @@ fn cold_boot_prints_the_guest_text_and_writes_an_rgb_screenshot() {
     let mut reader = png::Decoder::new(png).read_info().unwrap();
     let mut rgb = vec![0; reader.output_buffer_size()];
     let frame = reader.next_frame(&mut rgb).unwrap();
-    assert_eq!((frame.width, frame.height), (640, 480));
+    assert_eq!(
+        (frame.width as usize, frame.height as usize),
+        (width, height)
+    );
     assert_eq!(frame.color_type, png::ColorType::Rgb);
     assert_eq!(frame.bit_depth, png::BitDepth::Eight);
     for (i, pixel) in rgb[..frame.buffer_size()].chunks_exact(3).enumerate() {
-        let lit = i % 640 < 2 && i / 640 < 2;
+        let lit = (x..x + 2).contains(&(i % width)) && (y..y + 2).contains(&(i / width));
         assert_eq!(
             pixel,
             if lit { [0xa7, 0x55, 0x11] } else { [0; 3] },
             "pixel {i}"
         );
     }
+
+    // Compare the pipe to the independently decoded, pixel-checked PNG.
+    let mut args = vec![
+        "boot.pgz",
+        "--frames",
+        "1",
+        "--rgb-frames",
+        "--expect",
+        "K2",
+    ];
+    args.extend_from_slice(rotation);
+    let stream = dir.run(&args);
+    let status = String::from_utf8(stream.stderr).unwrap();
+    assert!(stream.status.success(), "{status}");
+    assert!(status.contains("105000 cycles"));
+    assert!(stream.stdout == rgb, "RGB stream differs from PNG");
+}
+
+#[test]
+fn rgb_stream_tracks_each_refresh_and_leaves_the_last_frame_for_png() {
+    let dir = WorkDir::new();
+    // Enable the graphics background. Copy each PS/2 byte to its red channel.
+    let code = [
+        0xa9, 4, 0x8d, 0, 0xd0, // enable graphics
+        0xad, 0x44, 0xd6, 0x29, 1, 0xd0, 0xf9, // poll until ready
+        0xad, 0x42, 0xd6, 0x8d, 0x0f, 0xd0, 0x80, 0xf1, // read, store and repeat
+    ];
+    let mut image = vec![b'Z', 0, 0x20, 0, code.len() as u8, 0, 0];
+    image.extend(code);
+    image.extend([0, 0x20, 0, 0, 0, 0]);
+    fs::write(dir.0.join("color.pgz"), image).unwrap();
+    fs::write(dir.0.join("input.keys"), "1 5 down\n2 Space down\n").unwrap();
+    let stream = dir.run(&[
+        "color.pgz",
+        "--frames",
+        "3",
+        "--keys",
+        "input.keys",
+        "--rgb-frames",
+        "--png",
+        "last.png",
+    ]);
+    let status = String::from_utf8(stream.stderr).unwrap();
+    assert!(stream.status.success(), "{status}");
+    assert!(status.contains("3 frames"));
+    const SIZE: usize = 640 * 480 * 3;
+    assert_eq!(stream.stdout.len(), 3 * SIZE);
+    for (frame, red) in stream.stdout.chunks_exact(SIZE).zip([0, 0x2e, 0x29]) {
+        assert!(frame.chunks_exact(3).all(|pixel| pixel == [red, 0, 0]));
+    }
+    let png = fs::File::open(dir.0.join("last.png")).unwrap();
+    let mut reader = png::Decoder::new(png).read_info().unwrap();
+    let mut rgb = vec![0; SIZE];
+    reader.next_frame(&mut rgb).unwrap();
+    assert!(rgb == stream.stdout[2 * SIZE..]);
+}
+
+#[test]
+fn zero_refreshes_produce_an_empty_rgb_stream() {
+    let dir = WorkDir::new();
+    fs::write(dir.0.join("boot.pgz"), program(3)).unwrap();
+    let output = dir.run(&["boot.pgz", "--frames", "0", "--rgb-frames"]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8(output.stderr)
+        .unwrap()
+        .contains("0 frames"));
 }
 
 #[test]
@@ -162,6 +244,15 @@ fn option_errors_are_reported_before_boot() {
     let dir = WorkDir::new();
     dir.reject(&["--frames", "-1"], "invalid frame count");
     dir.reject(&["--frames", "1", "--png"], "--png requires a value");
+    dir.reject(&["--rotate"], "--rotate requires a value");
+    dir.reject(&["--rotate", "up"], "--rotate expects right or left");
+    dir.reject(&["--rgb-frames"], "--rgb-frames requires --frames");
+    for conflict in ["--text", "--check-basic"] {
+        dir.reject(
+            &["--frames", "1", "--rgb-frames", conflict],
+            "--rgb-frames cannot be combined",
+        );
+    }
     dir.reject(
         &["--frames", "1", "--unknown"],
         "unexpected argument --unknown",
@@ -175,6 +266,57 @@ fn option_errors_are_reported_before_boot() {
         args.extend_from_slice(conflict);
         dir.reject(&args, "separate modes");
     }
+}
+
+#[test]
+fn key_replay_drives_the_guest_before_each_requested_frame() {
+    let dir = WorkDir::new();
+    // Poll the PS/2 queue. Echo the low seven bits of each scan byte to
+    // text RAM so even the release and extended prefixes are printable.
+    let code = [
+        0xa2, 0, // LDX #0
+        0xad, 0x44, 0xd6, 0x29, 1, 0xd0, 0xf9, // wait for a byte
+        0xad, 0x42, 0xd6, 0x29, 0x7f, 0x48, // read, mask and save
+        0xa9, 2, 0x85, 1, 0x68, 0x9d, 0, 0xc0, // select text, write to $C000,X
+        0x64, 1, 0xe8, 0x80, 0xe6, // restore I/O, increment X, loop
+    ];
+    let mut image = vec![b'Z', 0, 0x20, 0, code.len() as u8, 0, 0];
+    image.extend(code);
+    image.extend([0, 0x20, 0, 0, 0, 0]);
+    fs::write(dir.0.join("echo.pgz"), image).unwrap();
+    fs::write(
+        dir.0.join("input.keys"),
+        "0 5 down\n1 left down\n1 Space down\n3 Space up\n4 Left up\n",
+    )
+    .unwrap();
+    for (frames, expected) in [
+        ("1", "."),
+        ("3", ".`k)"),
+        ("4", ".`k)p)"),
+        ("5", ".`k)p)`pk"),
+    ] {
+        let output = dir.run(&[
+            "echo.pgz",
+            "--frames",
+            frames,
+            "--keys",
+            "input.keys",
+            "--text",
+        ]);
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(text.lines().nth(1), Some(expected), "frame count {frames}");
+    }
+}
+
+#[test]
+fn bad_key_files_are_reported_before_boot() {
+    let dir = WorkDir::new();
+    dir.reject(&["--keys", "trace"], "--keys requires --frames");
+    let args = ["--frames", "1", "--keys", "trace"];
+    dir.reject(&args, "trace");
+    fs::write(dir.0.join("trace"), "0 5 down\n3 BadKey up\n").unwrap();
+    dir.reject(&args, "trace:2: unknown key");
 }
 
 #[test]
