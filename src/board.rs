@@ -23,6 +23,7 @@ pub struct Board {
     lut: [[u8; 8]; 4],
     line: u16,
     column: u16,
+    audio_clocks: u32,
     pub frames: u64,
     next_line: u64,
     rng: u16,
@@ -60,6 +61,7 @@ impl Board {
             keyboard: Keyboard::default(),
             card: SdCard::default(),
             column: 0,
+            audio_clocks: 0,
             line: 0,
             frames: 0,
             next_line: LINE_CLOCKS,
@@ -189,6 +191,12 @@ impl Board {
         }
         match port {
             0x1600 | 0x1608 | 0x1610 | 0x16a0 | 0x16a1 => {
+                // Finish the preceding level before changing the PSG or
+                // piezo. Two writes in one line can be an entire pulse.
+                // As for raster reads, column marks the instruction start.
+                let elapsed = u32::from(self.column) / 4;
+                self.audio.advance(elapsed - self.audio_clocks);
+                self.audio_clocks = elapsed;
                 self.io[port] = val;
                 self.audio.write(addr, val);
             }
@@ -215,7 +223,8 @@ impl Board {
             }
             self.next_line += LINE_CLOCKS;
             self.line += 1;
-            self.audio.advance(LINE_CLOCKS as u32);
+            self.audio.advance(LINE_CLOCKS as u32 - self.audio_clocks);
+            self.audio_clocks = 0;
             let irq = self
                 .timers
                 .advance(LINE_CLOCKS as u32, self.line == visible);

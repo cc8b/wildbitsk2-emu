@@ -337,6 +337,36 @@ fn sd_image_must_exist_and_contain_complete_sectors() {
 }
 
 #[test]
+fn wav_preserves_pulses_shorter_than_a_scanline() {
+    let dir = WorkDir::new();
+    // Both edges occur during the first 200 clocks. A mixer that only
+    // sees the final register values would emit a completely silent file.
+    for (port, on, off, sign) in [(0xa0, 0x10, 0x00, 1), (0x08, 0xf0, 0xff, -1)] {
+        let mut code = vec![0xa9, on, 0x8d, port, 0xd6]; // piezo or both noise volumes
+        code.extend([0xea; 30]); // 60 clocks
+        code.extend([0xa9, off, 0x8d, port, 0xd6, 0xdb]);
+        let mut image = vec![b'Z', 0, 0x20, 0, code.len() as u8, 0, 0];
+        image.extend(code);
+        image.extend([0, 0x20, 0, 0, 0, 0]);
+        fs::write(dir.0.join("pulse.pgz"), image).unwrap();
+        let result = dir.run(&["pulse.pgz", "--frames", "1", "--wav", "pulse.wav"]);
+        assert!(result.status.success(), "{result:?}");
+        let wav = fs::read(dir.0.join("pulse.wav")).unwrap();
+        assert_eq!(wav.len(), 44 + 800 * 4);
+        let sample = |at| i16::from_le_bytes([wav[at], wav[at + 1]]);
+        // First sample spans 131.25 guest clocks. Both edges must fit
+        // within it, leaving only a small AC-coupling tail afterwards.
+        let first = sign * sample(44);
+        assert!(
+            (1800..3100).contains(&first),
+            "port {port:x}, first {first}"
+        );
+        assert_eq!(sample(44), sample(46));
+        assert!(sample(48).abs() < 10);
+    }
+}
+
+#[test]
 fn wav_records_psg_samples_at_the_guest_rate_without_a_device() {
     let dir = WorkDir::new();
     // Route the two chips separately and turn on only the left chip,

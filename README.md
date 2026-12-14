@@ -105,7 +105,10 @@ target/release/k2emu demo.pgz --frames 600 --keys input.keys --wav replay.wav
 stereo PCM. It uses the same mixer as the live window and works in a
 `--no-default-features` build. Each 60 Hz refresh produces 800 stereo
 sample pairs. A change to 70 Hz preserves fractional samples between
-refreshes. Timing follows the emulator's scanline clock.
+refreshes. The mixer advances to each PSG or piezo write, so even a pulse
+that starts and ends on the same scanline contributes to the recording.
+Writes use the instruction's start time. The exact bus cycle within that
+instruction is still approximate.
 
 Use `--frames N` to set the recording length. If `--check-basic` is also
 present, recording begins after the firmware check. Add `--rgb-frames`
