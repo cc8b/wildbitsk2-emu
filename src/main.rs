@@ -23,7 +23,7 @@ use std::{
 
 const HELP: &str = "k2emu [PROGRAM.pgz] [--flash FILE] [--font FILE] [--sd IMAGE]
        [--frames N] [--keys FILE] [--text] [--png FILE] [--rotate right|left]
-       [--expect TEXT] [--check-basic] [--rgb-frames] [--wav FILE]
+       [--expect TEXT] [--check-basic] [--rgb-frames | --ram-frames START:LEN] [--wav FILE]
 
 Boot the Wildbits K2 MMU firmware, or cold-load a standalone PGZ.
 --flash FILE    Boot a local 512 KiB MMU flash image
@@ -34,6 +34,7 @@ Boot the Wildbits K2 MMU firmware, or cold-load a standalone PGZ.
 --png FILE      Save the final screen
 --wav FILE      With --frames, record the guest mixer at 48 kHz, PCM16 stereo
 --rgb-frames    With --frames, stream every frame as RGB24 to stdout
+--ram-frames START:LEN   Stream a physical RAM range per refresh (decimal bytes)
 --rotate DIR    Turn the display and image outputs 90 degrees right or left
 --expect TEXT   Check a substring of the text plane
 --check-basic   Boot, type PRINT 1234 via PS/2 and check the output
@@ -52,6 +53,7 @@ struct Options {
     png: Option<PathBuf>,
     wav: Option<PathBuf>,
     rgb_frames: bool,
+    ram_frames: Option<std::ops::Range<usize>>,
     rotation: Rotation,
     expect: Option<String>,
     text: bool,
@@ -70,6 +72,17 @@ fn options() -> Result<Options, String> {
             "--png" => opt.png = Some(next()?.into()),
             "--wav" => opt.wav = Some(next()?.into()),
             "--rgb-frames" => opt.rgb_frames = true,
+            "--ram-frames" => {
+                let range = next()?;
+                let invalid = "--ram-frames expects decimal START:LEN with a positive length";
+                let (start, len) = range.split_once(':').ok_or(invalid)?;
+                let start = start.parse::<usize>().map_err(|_| invalid)?;
+                let len = len.parse::<usize>().map_err(|_| invalid)?;
+                if len == 0 {
+                    return Err(invalid.into());
+                }
+                opt.ram_frames = Some(start..start.checked_add(len).ok_or(invalid)?);
+            }
             "--rotate" => {
                 opt.rotation = match next()?.as_str() {
                     "right" => Rotation::Right,
@@ -84,6 +97,16 @@ fn options() -> Result<Options, String> {
             "--check-basic" => opt.check_basic = true,
             _ if !arg.starts_with('-') && opt.program.is_none() => opt.program = Some(arg.into()),
             _ => return Err(format!("unexpected argument {arg}")),
+        }
+    }
+    if opt.ram_frames.is_some() {
+        if opt.frames.is_none() {
+            return Err("--ram-frames requires --frames N".into());
+        }
+        if opt.rgb_frames || opt.text || opt.check_basic {
+            return Err(
+                "--ram-frames cannot be combined with --rgb-frames, --text or --check-basic".into(),
+            );
         }
     }
     if opt.rgb_frames && opt.frames.is_none() {
@@ -329,13 +352,19 @@ fn run() -> Result<(), String> {
         check_basic(&mut board, &mut cpu)?;
     }
     if opt.frames.is_some() || opt.check_basic {
+        if let Some(range) = &opt.ram_frames {
+            if range.end > board.ram.len() {
+                return Err("--ram-frames range exceeds physical RAM".into());
+            }
+        }
         if let Some(path) = &opt.wav {
             board
                 .audio
                 .record(path)
                 .map_err(|e| format!("{}: {e}", path.display()))?;
         }
-        let mut stream = opt.rgb_frames.then(|| io::stdout().lock());
+        let binary = opt.rgb_frames || opt.ram_frames.is_some();
+        let mut stream = binary.then(|| io::stdout().lock());
         for frame in 0..opt.frames.unwrap_or(0) {
             replay.inject(frame, &mut board.keyboard);
             board.frame(&mut cpu);
@@ -344,10 +373,17 @@ fn run() -> Result<(), String> {
                 .end_frame()
                 .map_err(|e| format!("writing WAV frame {frame}: {e}"))?;
             if let Some(out) = &mut stream {
-                monitor.render(&board);
-                monitor.encode_rgb(&mut rgb);
+                let bytes = if let Some(range) = &opt.ram_frames {
+                    // Physical memory only. Reading a mapped peripheral here
+                    // could change the program under observation.
+                    &board.ram[range.clone()]
+                } else {
+                    monitor.render(&board);
+                    monitor.encode_rgb(&mut rgb);
+                    rgb.as_slice()
+                };
                 // Make each whole frame available to a waiting pipe reader.
-                out.write_all(&rgb)
+                out.write_all(bytes)
                     .and_then(|()| out.flush())
                     .map_err(|e| format!("writing RGB frame {frame}: {e}"))?;
             }
@@ -362,7 +398,7 @@ fn run() -> Result<(), String> {
             cpu.cycles,
             cpu.regs.pc24()
         );
-        if opt.rgb_frames {
+        if binary {
             eprintln!("{summary}");
         } else {
             println!("{summary}");

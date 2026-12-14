@@ -476,3 +476,77 @@ fn wav_paths_cannot_destroy_replay_inputs() {
     assert_eq!(fs::read(dir.0.join("boot.pgz")).unwrap(), pgz);
     assert_eq!(fs::read(dir.0.join("replay.keys")).unwrap(), b"0 5 down\n");
 }
+
+#[test]
+fn ram_stream_tracks_the_guest_across_refreshes_with_audio() {
+    let dir = WorkDir::new();
+    // Poll the keyboard and store the last byte at $0300.
+    let code = [
+        0xad, 0x44, 0xd6, 0x29, 1, 0xd0, 0xf9, // wait for input
+        0xad, 0x42, 0xd6, 0x8d, 0x00, 0x03, 0x80, 0xf1, // store and repeat
+    ];
+    let mut image = vec![b'Z', 0, 0x20, 0, code.len() as u8, 0, 0];
+    image.extend(code);
+    image.extend([0, 0x20, 0, 0, 0, 0]);
+    fs::write(dir.0.join("keys.pgz"), image).unwrap();
+    fs::write(dir.0.join("input.keys"), "1 5 down\n3 Space down\n").unwrap();
+    let output = dir.run(&[
+        "keys.pgz",
+        "--frames",
+        "4",
+        "--keys",
+        "input.keys",
+        "--ram-frames",
+        "767:3",
+        "--wav",
+        "keys.wav",
+    ]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, [0, 0, 0, 0, 0x2e, 0, 0, 0x2e, 0, 0, 0x29, 0]);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("4 frames"));
+    assert_eq!(
+        fs::metadata(dir.0.join("keys.wav")).unwrap().len(),
+        44 + 4 * 800 * 4
+    );
+    let empty = dir.run(&["keys.pgz", "--frames", "0", "--ram-frames", "2097151:1"]);
+    assert!(empty.status.success() && empty.stdout.is_empty());
+}
+
+#[test]
+fn ram_stream_rejects_invalid_ranges_and_mixed_output() {
+    let dir = WorkDir::new();
+    dir.reject(&["--ram-frames", "0:1"], "requires --frames");
+    for mode in ["--text", "--rgb-frames", "--check-basic"] {
+        dir.reject(
+            &["--ram-frames", "0:1", "--frames", "1", mode],
+            "--ram-frames cannot be combined",
+        );
+    }
+    for invalid in [
+        "1",
+        ":2",
+        "0:0",
+        "-1:3",
+        "0:1:2",
+        &format!("{}:1", usize::MAX),
+    ] {
+        dir.reject(
+            &["--ram-frames", invalid, "--frames", "1"],
+            "--ram-frames expects",
+        );
+    }
+    fs::write(dir.0.join("boot.pgz"), program(3)).unwrap();
+    dir.reject(
+        &[
+            "boot.pgz",
+            "--frames",
+            "0",
+            "--ram-frames",
+            "2097151:2",
+            "--wav",
+            "bad.wav",
+        ],
+        "exceeds physical RAM",
+    );
+    assert!(!dir.0.join("bad.wav").exists());
+}

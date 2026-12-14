@@ -87,6 +87,9 @@ target/release/k2emu --frames 150 --expect SuperBASIC --text --png build/ready.p
   `--rotate left` for the window, PNG and video stream.
 - [Frame comparisons](docs/frames.md) use `--frames N --rgb-frames` to
   stream every completed screen to a test program as packed RGB24.
+  Use [RAM snapshots](docs/frames.md#measure-game-updates-independently-of-drawing)
+  with `--frames N --ram-frames START:LEN` to measure how often game state
+  advances during a replay.
 
 ### Live sound
 

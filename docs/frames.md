@@ -28,3 +28,33 @@ for n in range(60):
 Use `--png FILE` alongside the stream to keep the final screen.
 `--expect TEXT` can still check guest text memory. The simulator rejects
 `--text` and `--check-basic` because those modes also write to standard output.
+
+## Measure game updates independently of drawing
+
+With `--ram-frames START:LEN`, each record contains LEN bytes of physical
+SRAM beginning at START, sampled after one refresh. Both values are decimal.
+The first address is zero and the last is 2097151. Obtain the physical
+address from the linker map and the program's bank mapping. The emulator
+reads memory directly, so observing a byte cannot acknowledge an interrupt
+or consume a key.
+
+For a routine that increments a byte at physical address 768 once per
+update, the command below measures the number of updates over 60 refresh
+intervals. It uses 61 observations to include both endpoints and allows
+the byte to wrap. This assumes fewer than 256 updates between observations.
+
+```sh
+target/release/k2emu demo.pgz --frames 61 --ram-frames 768:1 |
+  python3 -c '
+import sys
+counter = sys.stdin.buffer.read()
+if len(counter) != 61:
+    sys.exit("Incomplete replay")
+print(sum((b - a) % 256 for a, b in zip(counter, counter[1:])))
+'
+```
+
+The stream has no header or padding. The summary goes to standard error.
+Use `--keys`, `--wav` and `--png` to compare state with input, sound and the
+last screen in one replay. The RAM stream needs standard output to itself.
+Run a second replay for `--rgb-frames`, `--text` or `--check-basic`.
