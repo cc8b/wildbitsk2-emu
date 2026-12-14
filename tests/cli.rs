@@ -508,7 +508,7 @@ fn ram_stream_tracks_the_guest_across_refreshes_with_audio() {
         fs::metadata(dir.0.join("keys.wav")).unwrap().len(),
         44 + 4 * 800 * 4
     );
-    let empty = dir.run(&["keys.pgz", "--frames", "0", "--ram-frames", "2097151:1"]);
+    let empty = dir.run(&["keys.pgz", "--frames", "0", "--ram-frames", "6815743:1"]);
     assert!(empty.status.success() && empty.stdout.is_empty());
 }
 
@@ -522,14 +522,7 @@ fn ram_stream_rejects_invalid_ranges_and_mixed_output() {
             "--ram-frames cannot be combined",
         );
     }
-    for invalid in [
-        "1",
-        ":2",
-        "0:0",
-        "-1:3",
-        "0:1:2",
-        &format!("{}:1", usize::MAX),
-    ] {
+    for invalid in ["1", ":2", "0:0", "-1:3", "0:1:2", "1:invalid"] {
         dir.reject(
             &["--ram-frames", invalid, "--frames", "1"],
             "--ram-frames expects",
@@ -542,11 +535,46 @@ fn ram_stream_rejects_invalid_ranges_and_mixed_output() {
             "--frames",
             "0",
             "--ram-frames",
-            "2097151:2",
+            "524287:2",
             "--wav",
             "bad.wav",
         ],
         "exceeds physical RAM",
     );
     assert!(!dir.0.join("bad.wav").exists());
+}
+
+#[test]
+fn ram_stream_uses_physical_sram_windows() {
+    let dir = WorkDir::new();
+    let mut pgz = program(3);
+    let entry = pgz.split_off(pgz.len() - 6);
+    for bank in [0, 0x20, 0x40, 0x60] {
+        pgz.extend([0, 3, bank, 2, 0, 0, bank, 0xff]);
+    }
+    pgz.extend(entry);
+    fs::write(dir.0.join("banks.pgz"), pgz).unwrap();
+    for bank in [0u8, 0x20, 0x40, 0x60] {
+        let start = (usize::from(bank) << 16) + 0x300;
+        let stream = dir.run(&[
+            "banks.pgz",
+            "--frames",
+            "1",
+            "--ram-frames",
+            &format!("{start}:2"),
+        ]);
+        assert!(stream.status.success(), "{stream:?}");
+        assert_eq!(stream.stdout, [bank, 0xff]);
+    }
+    for hole in [
+        "524288:1",
+        "15728640:1",
+        &format!("1:{}", usize::MAX),
+        &format!("{}:1", usize::MAX),
+    ] {
+        dir.reject(
+            &["banks.pgz", "--frames", "1", "--ram-frames", hole],
+            "exceeds physical RAM window",
+        );
+    }
 }

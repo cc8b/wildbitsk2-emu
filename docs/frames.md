@@ -33,8 +33,10 @@ Use `--png FILE` alongside the stream to keep the final screen.
 
 With `--ram-frames START:LEN`, each record contains LEN bytes of physical
 SRAM beginning at START, sampled after one refresh. Both values are decimal.
-The first address is zero and the last is 2097151. Obtain the physical
-address from the linker map and the program's bank mapping. The emulator
+Use the same addresses as the DMA controller and PGZ loader. A range
+must fit in one of the four 512 KiB windows beginning at 0, 2097152,
+4194304 or 6291456. For a CPU address in bank zero, check the MMU mapping
+before choosing the physical address. The emulator
 reads memory directly, so observing a byte cannot acknowledge an interrupt
 or consume a key.
 

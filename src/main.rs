@@ -81,7 +81,10 @@ fn options() -> Result<Options, String> {
                 if len == 0 {
                     return Err(invalid.into());
                 }
-                opt.ram_frames = Some(start..start.checked_add(len).ok_or(invalid)?);
+                opt.ram_frames = Some(
+                    Board::ram_range(start, len)
+                        .ok_or("--ram-frames range exceeds physical RAM window")?,
+                );
             }
             "--rotate" => {
                 opt.rotation = match next()?.as_str() {
@@ -352,11 +355,6 @@ fn run() -> Result<(), String> {
         check_basic(&mut board, &mut cpu)?;
     }
     if opt.frames.is_some() || opt.check_basic {
-        if let Some(range) = &opt.ram_frames {
-            if range.end > board.ram.len() {
-                return Err("--ram-frames range exceeds physical RAM".into());
-            }
-        }
         if let Some(path) = &opt.wav {
             board
                 .audio
