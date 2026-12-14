@@ -578,3 +578,26 @@ fn ram_stream_uses_physical_sram_windows() {
         );
     }
 }
+
+#[test]
+fn turbo_key_is_validated_and_never_changes_headless_timing() {
+    let work = WorkDir::new();
+    work.reject(&["--turbo-key", "NoSuchKey"], "unknown turbo key");
+    fs::write(work.0.join("test.pgz"), program(3)).unwrap();
+    fs::write(work.0.join("test.keys"), "0 ] down\n1 ] up\n").unwrap();
+    let args = [
+        "test.pgz",
+        "--frames",
+        "3",
+        "--keys",
+        "test.keys",
+        "--ram-frames",
+        "8192:32",
+    ];
+    let normal = work.run(&args);
+    let turbo = work.run(&[&args[..], &["--turbo-key", "RightBracket"]].concat());
+    assert!(normal.status.success() && turbo.status.success());
+    assert_eq!(normal.stdout.len(), 96);
+    assert_eq!(normal.stdout, turbo.stdout);
+    assert_eq!(normal.stderr, turbo.stderr);
+}

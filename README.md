@@ -20,6 +20,12 @@ make run
 At the BASIC prompt, type `PRINT 1234` and press Enter. The keyboard follows
 physical US key positions. Escape goes to the guest. Close the window to exit.
 
+For interactive testing, add `--turbo-key RightBracket` to run four guest
+frames per display update while holding **]**. Audio speeds up with the game
+and returns to normal on release. Use any [replay key name](docs/keys.md).
+Only the interactive window reserves the selected key. Without this option
+all keys go to the guest. Headless replays always use normal timing.
+
 `make run` builds the release executable and runs [firmware.py](firmware.py).
 The first boot downloads only the MMU flash and font from
 [Foenijs](https://www.white-flame.com/foenijs/?model=f256k2). The installer

@@ -61,7 +61,7 @@ impl Replay {
     }
 }
 
-fn key(name: &str) -> Option<Key> {
+pub(crate) fn key(name: &str) -> Option<Key> {
     use Key::*;
     const DIGITS: [Key; 10] = [Key0, Key1, Key2, Key3, Key4, Key5, Key6, Key7, Key8, Key9];
     const LETTERS: [Key; 26] = [

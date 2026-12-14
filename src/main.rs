@@ -22,13 +22,14 @@ use std::{
 };
 
 const HELP: &str = "k2emu [PROGRAM.pgz] [--flash FILE] [--font FILE] [--sd IMAGE]
-       [--frames N] [--keys FILE] [--text] [--png FILE] [--rotate right|left]
+       [--turbo-key KEY] [--frames N] [--keys FILE] [--text] [--png FILE] [--rotate right|left]
        [--expect TEXT] [--check-basic] [--rgb-frames | --ram-frames START:LEN] [--wav FILE]
 
 Boot the Wildbits K2 MMU firmware, or cold-load a standalone PGZ.
 --flash FILE    Boot a local 512 KiB MMU flash image
 --font FILE     Use a local 2 KiB 8x8 text font
 --frames N      Run headless and stop after N screen refreshes
+--turbo-key KEY Hold this key in the window to run four guest frames per display update
 --keys FILE     Before each frame, replay PS/2 events (e.g. 0 Left down)
 --text          Print the final text plane
 --png FILE      Save the final screen
@@ -40,7 +41,7 @@ Boot the Wildbits K2 MMU firmware, or cold-load a standalone PGZ.
 --check-basic   Boot, type PRINT 1234 via PS/2 and check the output
 --sd IMAGE      Mount a private in-memory copy of a raw SD card
 K2EMU_FIRMWARE sets the directory for the default flash and font files.
-Close the window to exit. Keyboard events go to the emulated K2.";
+Close the window to exit. All keys except the optional turbo key go to the emulated K2.";
 
 #[derive(Default)]
 struct Options {
@@ -58,6 +59,7 @@ struct Options {
     expect: Option<String>,
     text: bool,
     check_basic: bool,
+    turbo_key: Option<Key>,
 }
 
 fn options() -> Result<Options, String> {
@@ -95,6 +97,9 @@ fn options() -> Result<Options, String> {
             }
             "--frames" => opt.frames = Some(next()?.parse().map_err(|_| "invalid frame count")?),
             "--keys" => opt.keys = Some(next()?.into()),
+            "--turbo-key" => {
+                opt.turbo_key = Some(replay::key(&next()?).ok_or("unknown turbo key")?);
+            }
             "--text" => opt.text = true,
             "--expect" => opt.expect = Some(next()?),
             "--check-basic" => opt.check_basic = true,
@@ -293,7 +298,12 @@ fn check_basic(board: &mut Board, cpu: &mut Cpu) -> Result<(), String> {
     Ok(())
 }
 
-fn play(board: &mut Board, cpu: &mut Cpu, monitor: &mut Monitor) -> Result<(), String> {
+fn play(
+    board: &mut Board,
+    cpu: &mut Cpu,
+    monitor: &mut Monitor,
+    turbo_key: Option<Key>,
+) -> Result<(), String> {
     let (width, height) = monitor.dimensions();
     let mut window = Window::new(
         "Wildbits K2  |  65816 MMU",
@@ -325,13 +335,25 @@ fn play(board: &mut Board, cpu: &mut Cpu, monitor: &mut Monitor) -> Result<(), S
             window.set_target_fps(hz);
             rate = hz;
         }
+        let speed = if turbo_key.is_some_and(|key| window.is_key_down(key)) {
+            4
+        } else {
+            1
+        };
         for key in window.get_keys_pressed(KeyRepeat::No) {
-            board.keyboard.key(key, true);
+            if Some(key) != turbo_key {
+                board.keyboard.key(key, true);
+            }
         }
         for key in window.get_keys_released() {
-            board.keyboard.key(key, false);
+            if Some(key) != turbo_key {
+                board.keyboard.key(key, false);
+            }
         }
-        board.frame(cpu);
+        board.audio.set_playback_speed(speed);
+        for _ in 0..speed {
+            board.frame(cpu);
+        }
         monitor.render(board);
         window
             .update_with_buffer(monitor.pixels(), width, height)
@@ -405,7 +427,7 @@ fn run() -> Result<(), String> {
             monitor.render(&board);
         }
     } else {
-        play(&mut board, &mut cpu, &mut monitor)?;
+        play(&mut board, &mut cpu, &mut monitor, opt.turbo_key)?;
     }
     if opt.text {
         println!("{}", screen(&board));

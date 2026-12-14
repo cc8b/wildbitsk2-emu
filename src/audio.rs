@@ -37,6 +37,17 @@ impl Audio {
         }
     }
 
+    /// Speed up the interactive output clock without changing the CPU
+    /// instruction stream, the PSG oscillators or the recording clock.
+    pub fn set_playback_speed(&mut self, frames_per_update: u8) {
+        #[cfg(feature = "sound")]
+        if let Some(device) = &mut self.device {
+            device.set_speed(frames_per_update);
+        }
+        #[cfg(not(feature = "sound"))]
+        let _ = frames_per_update;
+    }
+
     pub fn write(&mut self, addr: u16, data: u8) {
         self.mixer.write(addr, data);
     }
@@ -230,6 +241,8 @@ mod synth {
         chip_tick: u64,
         chip_left: u64,
         sample_left: u64,
+        sample_period: u64,
+        next_period: u64,
         area: [f64; 2],
         dc: [f32; 2],
         filter: f32,
@@ -243,9 +256,22 @@ mod synth {
                 chip_tick,
                 chip_left: chip_tick,
                 sample_left: SAMPLE,
+                sample_period: SAMPLE,
+                next_period: SAMPLE,
                 area: [0.0; 2],
                 dc: [0.0; 2],
                 filter: 1.0 - (-std::f32::consts::TAU * 12.0 / rate as f32).exp(),
+            }
+        }
+
+        // Integrate a longer stretch of guest time into each output
+        // sample. Finish a partial sample at its original scale first.
+        #[cfg(any(feature = "sound", test))]
+        pub(super) fn set_speed(&mut self, speed: u8) {
+            self.next_period = SAMPLE * u64::from(speed.max(1));
+            if self.sample_left == self.sample_period {
+                self.sample_period = self.next_period;
+                self.sample_left = self.next_period;
             }
         }
 
@@ -276,13 +302,14 @@ mod synth {
                     for (i, channel) in sample.iter_mut().enumerate() {
                         // AC coupling removes the steady offset of periodic
                         // noise and lets the one-bit buzzer settle to silence.
-                        let value = (self.area[i] / SAMPLE as f64) as f32;
+                        let value = (self.area[i] / self.sample_period as f64) as f32;
                         self.dc[i] += self.filter * (value - self.dc[i]);
                         *channel = (value - self.dc[i]).clamp(-1.0, 1.0);
                     }
                     emit(sample);
                     self.area = [0.0; 2];
-                    self.sample_left = SAMPLE;
+                    self.sample_period = self.next_period;
+                    self.sample_left = self.sample_period;
                 }
             }
         }
@@ -400,6 +427,30 @@ mod synth {
                 assert_eq!(count, rate);
                 assert_eq!(edges, 440);
             }
+        }
+
+        #[test]
+        fn fast_forward_preserves_chip_ticks_and_output_queue_rate() {
+            let mut clock = Clock::new(48_000);
+            let mut mixer = Mixer::default();
+            mixer.write(0xd608, 0x90);
+            for speed in [1u8, 4, 4, 1] {
+                clock.set_speed(speed);
+                let mut count = 0;
+                for _ in 0..525 * usize::from(speed) {
+                    clock.advance(&mut mixer, 200, |pair| {
+                        count += 1;
+                        assert!(pair[0].abs() < 0.4);
+                    });
+                }
+                assert_eq!(count, 800);
+            }
+            // Do not change the denominator of a partially collected sample.
+            clock.advance(&mut mixer, 100, |_| unreachable!());
+            clock.set_speed(4);
+            assert_eq!(clock.sample_period, SAMPLE);
+            clock.advance(&mut mixer, 100, |_| {});
+            assert_eq!(clock.sample_period, SAMPLE * 4);
         }
 
         #[test]
@@ -540,6 +591,10 @@ mod playback {
                 queue,
                 clock: Clock::new(rate),
             })
+        }
+
+        pub(super) fn set_speed(&mut self, speed: u8) {
+            self.clock.set_speed(speed);
         }
 
         pub(super) fn pace(&self) {
