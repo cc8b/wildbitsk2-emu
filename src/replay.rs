@@ -78,6 +78,8 @@ fn key(name: &str) -> Option<Key> {
         b"enter" => Enter,
         b"escape" => Escape,
         b"backspace" => Backspace,
+        b"[" | b"leftbracket" => LeftBracket,
+        b"]" | b"rightbracket" => RightBracket,
         b"tab" => Tab,
         b"leftshift" => LeftShift,
         b"rightshift" => RightShift,
@@ -96,6 +98,17 @@ mod tests {
             assert_eq!(keyboard.read(0xd642), Some(byte));
         }
         assert!(!keyboard.irq_pending());
+    }
+
+    #[test]
+    fn bracket_shortcuts_send_make_and_break_codes() {
+        let mut replay =
+            Replay::parse("1 [ down\n1 LeftBracket up\n2 RightBracket down\n2 ] up").unwrap();
+        let mut keyboard = Keyboard::default();
+        replay.inject(1, &mut keyboard);
+        expect_bytes(&mut keyboard, &[0x54, 0xf0, 0x54]);
+        replay.inject(2, &mut keyboard);
+        expect_bytes(&mut keyboard, &[0x5b, 0xf0, 0x5b]);
     }
 
     #[test]
