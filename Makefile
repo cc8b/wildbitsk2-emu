@@ -30,4 +30,5 @@ test-basic: build firmware
 check:
 	$(CARGO) fmt --check
 	$(CARGO) clippy --release --locked --all-targets -- -D warnings
-	$(CARGO) test --release --locked --no-default-features
+	# CLI tests also build k2emu. Keep the silent binary out of the play path.
+	$(CARGO) test --release --locked --no-default-features --target-dir target/no-sound
