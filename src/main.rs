@@ -21,13 +21,14 @@ use std::{
     process::ExitCode,
 };
 
-const HELP: &str = "k2emu [PROGRAM.pgz] [--flash FILE] [--font FILE] [--sd IMAGE]
+const HELP: &str = "k2emu [PROGRAM.pgz] [--cpu-2x] [--flash FILE] [--font FILE] [--sd IMAGE]
        [--turbo-key KEY] [--frames N] [--keys FILE] [--text] [--png FILE] [--rotate right|left]
        [--expect TEXT] [--check-basic] [--rgb-frames | --ram-frames START:LEN] [--wav FILE]
 
 Boot the Wildbits K2 MMU firmware, or cold-load a standalone PGZ.
 --flash FILE    Boot a local 512 KiB MMU flash image
 --font FILE     Use a local 2 KiB 8x8 text font
+--cpu-2x        Model a 12.6 MHz CPU with unchanged video, timer and audio clocks
 --frames N      Run headless and stop after N screen refreshes
 --turbo-key KEY Hold this key in the window to run four guest frames per display update
 --keys FILE     Before each frame, replay PS/2 events (e.g. 0 Left down)
@@ -50,6 +51,7 @@ struct Options {
     font: Option<PathBuf>,
     sd: Option<PathBuf>,
     frames: Option<u64>,
+    cpu_2x: bool,
     keys: Option<PathBuf>,
     png: Option<PathBuf>,
     wav: Option<PathBuf>,
@@ -68,6 +70,7 @@ fn options() -> Result<Options, String> {
     while let Some(arg) = args.next() {
         let mut next = || args.next().ok_or_else(|| format!("{arg} requires a value"));
         match arg.as_str() {
+            "--cpu-2x" => opt.cpu_2x = true,
             "--flash" => opt.flash = Some(next()?.into()),
             "--font" => opt.font = Some(next()?.into()),
             "--sd" => opt.sd = Some(next()?.into()),
@@ -210,6 +213,9 @@ fn boot(opt: &Options) -> Result<(Board, Cpu), String> {
         (load(&flash_path, 524288)?, load(&font_path, 2048)?)
     };
     let mut board = Board::new(flash, &font)?;
+    if opt.cpu_2x {
+        board.double_cpu_at_boot();
+    }
     if let Some(path) = &opt.sd {
         let data = read(path)?;
         if data.is_empty() || data.len() % 512 != 0 {

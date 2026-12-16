@@ -601,3 +601,18 @@ fn turbo_key_is_validated_and_never_changes_headless_timing() {
     assert_eq!(normal.stdout, turbo.stdout);
     assert_eq!(normal.stderr, turbo.stderr);
 }
+
+#[test]
+fn doubled_cpu_preserves_video_and_sound_duration() {
+    let dir = WorkDir::new();
+    fs::write(dir.0.join("boot.pgz"), program(3)).unwrap();
+    let result = dir.run(&[
+        "boot.pgz", "--cpu-2x", "--frames", "2", "--wav", "two.wav", "--expect", "K2",
+    ]);
+    assert!(result.status.success(), "{result:?}");
+    assert!(String::from_utf8_lossy(&result.stdout).contains("420000 cycles"));
+    assert_eq!(
+        fs::metadata(dir.0.join("two.wav")).unwrap().len(),
+        44 + 1600 * 4
+    );
+}

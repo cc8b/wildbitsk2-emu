@@ -26,6 +26,7 @@ pub struct Board {
     audio_clocks: u32,
     pub frames: u64,
     next_line: u64,
+    cpu_scale: u64,
     rng: u16,
 }
 
@@ -65,8 +66,17 @@ impl Board {
             line: 0,
             frames: 0,
             next_line: LINE_CLOCKS,
+            cpu_scale: 1,
             rng: 1,
         })
+    }
+
+    /// Select the CPU budget before the first scanline. Timer zero,
+    /// raster position, the RTC and PSG keep their own oscillator rates.
+    pub fn double_cpu_at_boot(&mut self) {
+        assert_eq!(self.frames, 0);
+        self.cpu_scale = 2;
+        self.next_line = LINE_CLOCKS * self.cpu_scale;
     }
 
     fn physical(&self, addr: usize) -> usize {
@@ -213,15 +223,17 @@ impl Board {
 
     /// Accumulate instruction overshoot so that clocks per line stay exact.
     pub fn frame(&mut self, cpu: &mut Cpu) {
+        let cpu_clocks = LINE_CLOCKS * self.cpu_scale;
+        let dots_per_clock = 4 / self.cpu_scale;
         let lines = if self.io[0x1001] & 1 != 0 { 450 } else { 525 };
         let visible = if lines == 450 { 400 } else { 480 };
         loop {
             let target = self.next_line;
             while cpu.cycles < target {
-                self.column = (LINE_CLOCKS - (target - cpu.cycles)) as u16 * 4;
+                self.column = ((cpu_clocks - (target - cpu.cycles)) * dots_per_clock) as u16;
                 cpu.step(self);
             }
-            self.next_line += LINE_CLOCKS;
+            self.next_line += cpu_clocks;
             self.line += 1;
             self.audio.advance(LINE_CLOCKS as u32 - self.audio_clocks);
             self.audio_clocks = 0;
@@ -449,6 +461,31 @@ mod tests {
         b.ram[0x30..=0x31].fill(0);
         b.frame(&mut cpu);
         assert_eq!(b.ram[0x30..=0x31], [1, 1]);
+    }
+
+    #[test]
+    fn cpu_rate_does_not_change_the_timer_or_scanline_timebase() {
+        for scale in [1, 2] {
+            let mut b = board();
+            if scale == 2 {
+                b.double_cpu_at_boot();
+            }
+            let mut cpu = Cpu::new();
+            store(&mut b, 0xfffc, &[0, 0x20]);
+            store(&mut b, 0x2000, &[0xdb]); // STP permits exact cycle checks.
+            cpu.reset(&mut b);
+            b.write(0xd650, 11); // enable, clear and count up
+            for (mode, ticks) in [(0, 105_000u64), (1, 195_000)] {
+                b.write(0xd001, mode);
+                b.frame(&mut cpu);
+                assert_eq!(cpu.cycles, ticks * scale);
+                let clocks = (0..3).fold(0, |value, i| {
+                    value | (u64::from(b.read(0xd651 + i)) << (8 * i))
+                });
+                assert_eq!(clocks, ticks * 4);
+                assert_eq!(b.column, 800 - 4 / scale as u16);
+            }
+        }
     }
 
     #[test]

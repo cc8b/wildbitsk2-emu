@@ -20,6 +20,12 @@ make run
 At the BASIC prompt, type `PRINT 1234` and press Enter. The keyboard follows
 physical US key positions. Escape goes to the guest. Close the window to exit.
 
+Pass `--cpu-2x` for a 12.6 MHz CPU budget in either runner. It gives the
+CPU 400 clocks per line, preserving the video refresh, raster position,
+timer rates and sound pitch. The default remains 6.3 MHz. This option
+changes CPU timing only. The MMU, 64 sprite slots and peripheral coverage
+remain the same. Memory wait states and DMA contention are unmodeled.
+
 For interactive testing, add `--turbo-key RightBracket` to run four guest
 frames per display update while holding **]**. Audio speeds up with the game
 and returns to normal on release. Use any [replay key name](docs/keys.md).
@@ -130,7 +136,7 @@ the WAV, PNG and all input files. An existing output file is replaced.
 | --- | --- |
 | CPU and bus | [m65c816](https://crates.io/crates/m65c816) CPU core, four MMU tables, four 512 KiB SRAM windows, flash reads and paged I/O |
 | Video | Text, font RAM, palettes, cursor, borders, bitmaps, tilemaps and 64 sprites. The output is 640 × 480 with the 400-line mode centered. |
-| Timing | 6.3 MHz model, 200 clocks per scanline, 525 or 450 lines, frame and line IRQs, interval timers and an emulated RTC |
+| Timing | 6.3 or 12.6 MHz, 200 or 400 clocks per scanline, 525 or 450 lines, frame and line IRQs, interval timers and an emulated RTC |
 | Devices | PS/2 keyboard, SDHC over SPI, DMA fill and copy, arithmetic registers and deterministic random data |
 | Sound | Stereo SN76489 pair, mono routing and piezo output through CPAL |
 
