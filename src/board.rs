@@ -301,6 +301,9 @@ impl Bus for Board {
         if self.keyboard.irq_pending() {
             self.io[PENDING] |= 4;
         }
+        if self.keyboard.mouse.irq_pending() {
+            self.io[PENDING] |= 8;
+        }
         (0..3).any(|i| self.io[PENDING + i] & !self.io[MASK + i] != 0)
     }
 }
@@ -427,6 +430,28 @@ mod tests {
             b.write(0xd660 + group, 4);
             assert!(!b.irq_asserted());
         }
+    }
+
+    #[test]
+    fn each_unread_mouse_byte_reasserts_group_zero_bit_three() {
+        let mut b = board();
+        b.write(0xd641, 0xf4);
+        b.write(0xd640, 8);
+        b.write(0xd640, 0);
+        assert!(!b.irq_asserted()); // Masked but latched.
+        assert_eq!(b.read(0xd660), 8);
+        b.write(0xd66c, 0xf7);
+        assert!(b.irq_asserted());
+        assert_eq!(b.read(0xd643), 0xfa);
+        b.write(0xd660, 8);
+        assert!(!b.irq_asserted());
+        b.keyboard.mouse.point(161, 99, 1);
+        for byte in [9, 1, 1] {
+            assert!(b.irq_asserted());
+            assert_eq!(b.read(0xd643), byte);
+            b.write(0xd660, 8);
+        }
+        assert!(!b.irq_asserted());
     }
 
     #[test]

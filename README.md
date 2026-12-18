@@ -20,6 +20,10 @@ make run
 At the BASIC prompt, type `PRINT 1234` and press Enter. The keyboard follows
 physical US key positions. Escape goes to the guest. Close the window to exit.
 
+When a guest enables its [PS/2 mouse](docs/mouse.md), move the pointer over
+the bitmap to use the guest cursor. Pointer tracking follows window size
+and rotation. Leaving the bitmap or switching windows releases both buttons.
+
 Pass `--cpu-2x` for a 12.6 MHz CPU budget in either runner. It gives the
 CPU 400 clocks per line, preserving the video refresh, raster position,
 timer rates and sound pitch. The default remains 6.3 MHz. This option
@@ -72,7 +76,16 @@ must be visible at reset, outside the MMU registers at $0000–$0001 and
 the I/O window at $C000–$DFFF. The CPU starts in its reset emulation mode.
 
 `--sd` mounts a **private in-memory copy** of a raw image made of 512-byte
-sectors. The guest can write to that copy. All changes disappear at exit.
+sectors. Guest writes disappear at exit by default. To keep a session,
+pass `--sd-out` and a **new file name**. Close the window normally or
+complete a successful headless run to save the full image. Existing paths
+are refused. The input image stays intact. Only complete sector writes
+reach the saved image.
+
+```sh
+target/release/k2emu demo.pgz --sd card.img --sd-out session.img
+target/release/k2emu demo.pgz --sd session.img --sd-out next-session.img
+```
 
 ## Reproduce a run
 
@@ -95,6 +108,8 @@ target/release/k2emu --frames 150 --expect SuperBASIC --text --png build/ready.p
   runs the keyboard check first, then any extra frames requested.
 - [Keyboard replays](docs/keys.md) send a sequence of key presses and
   releases at fixed refreshes with `--frames N --keys input.keys`.
+- [Mouse replays](docs/mouse.md) use `--frames N --mouse input.mouse`.
+  Combine them with `--keys` to test keyboard shortcuts during a drag.
 - [Portrait monitors](docs/rotate.md) use `--rotate right` or
   `--rotate left` for the window, PNG and video stream.
 - [Frame comparisons](docs/frames.md) use `--frames N --rgb-frames` to
@@ -128,7 +143,8 @@ instruction is still approximate.
 Use `--frames N` to set the recording length. If `--check-basic` is also
 present, recording begins after the firmware check. Add `--rgb-frames`
 to capture the same interval on the video pipe. Use separate paths for
-the WAV, PNG and all input files. An existing output file is replaced.
+the WAV, PNG, SD export and all input files. Existing WAV and PNG files
+are replaced.
 
 ## Hardware coverage
 
@@ -137,13 +153,13 @@ the WAV, PNG and all input files. An existing output file is replaced.
 | CPU and bus | [m65c816](https://crates.io/crates/m65c816) CPU core, four MMU tables, four 512 KiB SRAM windows, flash reads and paged I/O |
 | Video | Text, font RAM, palettes, cursor, borders, bitmaps, tilemaps and 64 sprites. The output is 640 × 480 with the 400-line mode centered. |
 | Timing | 6.3 or 12.6 MHz, 200 or 400 clocks per scanline, 525 or 450 lines, frame and line IRQs, interval timers and an emulated RTC |
-| Devices | PS/2 keyboard, SDHC over SPI, DMA fill and copy, arithmetic registers and deterministic random data |
+| Devices | PS/2 keyboard and two-button mouse, SDHC over SPI, DMA fill and copy, arithmetic registers and deterministic random data |
 | Sound | Stereo SN76489 pair, mono routing and piezo output through CPAL |
 
 This is a development emulator. It samples video at frame end, so mid-frame
 palette and layer changes cannot reproduce raster effects. DMA and SPI transfers
 complete synchronously. The real-time clock starts from a fixed date.
-Extended video modes, the integrated keyboard matrix, joystick, mouse,
+Extended video modes, the integrated keyboard matrix, joystick,
 SID, OPL and MIDI are outside the current model. Timing-sensitive programs
 still need checks on hardware.
 

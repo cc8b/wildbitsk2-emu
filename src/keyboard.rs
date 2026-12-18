@@ -1,4 +1,4 @@
-//! External PS/2 keyboard, F256 I/O page 0.
+//! External PS/2 keyboard and shared mouse controller, F256 I/O page 0.
 //!
 //! Register layout and control pulses follow table 14.1 of the F256 manual.
 //! https://raw.githubusercontent.com/pweingar/C256jrManual/main/tex/f256jr_ref.pdf#page=78
@@ -6,6 +6,7 @@
 //! untranslated PS/2 set 2 byte stream. Firmware handles modifiers and ASCII.
 //! https://wiki.osdev.org/PS/2_Keyboard
 
+use crate::mouse::Mouse;
 use minifb::Key;
 use std::collections::VecDeque;
 
@@ -18,10 +19,12 @@ const STATUS: u16 = 0xd644;
 const SEND_KEYBOARD: u8 = 0x02;
 const SEND_MOUSE: u8 = 0x08;
 const CLEAR_KEYBOARD: u8 = 0x10;
+const CLEAR_MOUSE: u8 = 0x20;
 
 const KEYBOARD_EMPTY: u8 = 0x01;
 const MOUSE_EMPTY: u8 = 0x02;
 const MOUSE_ERROR: u8 = 0x10;
+const MOUSE_ACK: u8 = 0x20;
 const KEYBOARD_ERROR: u8 = 0x40;
 const KEYBOARD_ACK: u8 = 0x80;
 const ACK: u8 = 0xfa;
@@ -29,6 +32,7 @@ const RESEND: u8 = 0xfe;
 
 #[derive(Debug, Default)]
 pub struct Keyboard {
+    pub mouse: Mouse,
     input: VecDeque<u8>,
     control: u8,
     output: u8,
@@ -44,10 +48,14 @@ impl Keyboard {
             CTRL => self.control,
             OUT => self.output,
             KBD_IN => self.input.pop_front().unwrap_or(0),
-            MOUSE_IN => 0, // No mouse attached.
+            MOUSE_IN => self.mouse.read(),
             STATUS => {
                 self.status
-                    | MOUSE_EMPTY
+                    | if self.mouse.irq_pending() {
+                        0
+                    } else {
+                        MOUSE_EMPTY
+                    }
                     | if self.input.is_empty() {
                         KEYBOARD_EMPTY
                     } else {
@@ -67,8 +75,18 @@ impl Keyboard {
                 if falling & CLEAR_KEYBOARD != 0 {
                     self.input.clear();
                 }
+                if falling & CLEAR_MOUSE != 0 {
+                    self.mouse.clear();
+                }
+                if value & SEND_MOUSE != 0 {
+                    self.status &= !(MOUSE_ACK | MOUSE_ERROR);
+                }
                 if falling & SEND_MOUSE != 0 {
-                    self.status |= MOUSE_ERROR;
+                    self.status |= if self.mouse.command(self.output) {
+                        MOUSE_ACK
+                    } else {
+                        MOUSE_ERROR
+                    };
                 }
                 if value & SEND_KEYBOARD != 0 {
                     self.status &= !(KEYBOARD_ACK | KEYBOARD_ERROR);
@@ -292,6 +310,30 @@ mod tests {
         k.write(CTRL, 0x20);
         k.write(CTRL, 0);
         check_bytes(&mut k, &[0x1c, 0xf0, 0x1c]);
+    }
+
+    #[test]
+    fn mouse_status_and_fifo_pulses_leave_keyboard_data_intact() {
+        let mut k = Keyboard::default();
+        k.key(Key::A, true);
+        k.write(OUT, 0xf4);
+        k.write(CTRL, SEND_MOUSE);
+        assert_eq!(k.read(STATUS), Some(MOUSE_EMPTY));
+        k.write(CTRL, 0);
+        assert_eq!(k.read(STATUS), Some(MOUSE_ACK));
+        assert_eq!(k.read(MOUSE_IN), Some(ACK));
+        k.mouse.point(159, 101, 2);
+        assert_eq!(k.read(MOUSE_IN), Some(0x3a));
+        k.write(CTRL, CLEAR_MOUSE);
+        assert_eq!(k.read(STATUS), Some(MOUSE_ACK));
+        k.write(CTRL, 0);
+        assert_eq!(k.read(STATUS), Some(MOUSE_ACK | MOUSE_EMPTY));
+        k.write(OUT, 0);
+        k.write(CTRL, SEND_MOUSE);
+        k.write(CTRL, 0);
+        assert_eq!(k.read(STATUS), Some(MOUSE_ERROR));
+        assert_eq!(k.read(MOUSE_IN), Some(RESEND));
+        check_bytes(&mut k, &[0x1c]);
     }
 
     #[test]

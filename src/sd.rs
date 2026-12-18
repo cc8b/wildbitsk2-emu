@@ -71,6 +71,11 @@ impl SdCard {
         }
     }
 
+    /// Includes completed SPI writes only. A partial sector stays staged.
+    pub fn image(&self) -> &[u8] {
+        &self.image
+    }
+
     pub fn is_present(&self) -> bool {
         self.image.len() >= BLOCK
     }

@@ -1,62 +1,120 @@
-//! Headless key transitions. The guest sees the same PS/2 controller and
-//! scan codes as it would when a window supplies the key events.
-use crate::keyboard::Keyboard;
+//! Frame-indexed input. Both devices share the guest-visible PS/2
+//! controller with the interactive window.
+use crate::{keyboard::Keyboard, mouse::Mouse};
 use minifb::Key;
 use std::{collections::VecDeque, fs, path::Path};
 
-struct Event {
-    frame: u64,
+#[derive(Default)]
+pub struct Replay(VecDeque<(u64, KeyEvent)>);
+
+struct KeyEvent {
     key: Key,
     pressed: bool,
 }
 
 #[derive(Default)]
-pub struct Replay(VecDeque<Event>);
+pub struct MouseReplay(VecDeque<(u64, MouseEvent)>);
+
+struct MouseEvent {
+    x: i16,
+    y: i16,
+    buttons: u8,
+}
+
+fn load<T>(path: &Path, parse: fn(&str) -> Result<T, String>) -> Result<T, String> {
+    let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    parse(&text).map_err(|e| format!("{}:{e}", path.display()))
+}
+
+fn events<T>(
+    text: &str,
+    parse: impl Fn(&[&str]) -> Result<T, &'static str>,
+) -> Result<VecDeque<(u64, T)>, String> {
+    let mut events = VecDeque::new();
+    let mut previous = 0;
+    for (line, source) in text.lines().enumerate() {
+        let source = source.split_once('#').map_or(source, |(s, _)| s).trim();
+        if source.is_empty() {
+            continue;
+        }
+        let error = |reason: &str| format!("{}: {reason} in {source:?}", line + 1);
+        let mut fields = source.split_ascii_whitespace();
+        let frame = fields
+            .next()
+            .unwrap_or_default()
+            .parse::<u64>()
+            .map_err(|_| error("invalid frame"))?;
+        if frame < previous {
+            return Err(error("frames must be in chronological order"));
+        }
+        previous = frame;
+        let event = parse(&fields.collect::<Vec<_>>()).map_err(error)?;
+        events.push_back((frame, event));
+    }
+    Ok(events)
+}
 
 impl Replay {
     pub fn load(path: &Path) -> Result<Self, String> {
-        let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        Self::parse(&text).map_err(|e| format!("{}:{e}", path.display()))
+        load(path, Self::parse)
     }
 
     fn parse(text: &str) -> Result<Self, String> {
-        let mut events = VecDeque::new();
-        let mut previous = 0;
-        for (line, source) in text.lines().enumerate() {
-            let source = source.split_once('#').map_or(source, |(s, _)| s).trim();
-            if source.is_empty() {
-                continue;
-            }
-            let error = |reason: &str| format!("{}: {reason} in {source:?}", line + 1);
-            let mut fields = source.split_ascii_whitespace();
-            let (Some(frame), Some(name), Some(action), None) =
-                (fields.next(), fields.next(), fields.next(), fields.next())
-            else {
-                return Err(error("expected FRAME KEY down|up"));
+        events(text, |fields| {
+            let &[name, action] = fields else {
+                return Err("expected FRAME KEY down|up");
             };
-            let frame = frame.parse::<u64>().map_err(|_| error("invalid frame"))?;
-            if frame < previous {
-                return Err(error("frames must be in chronological order"));
-            }
-            previous = frame;
-            let key = key(name).ok_or_else(|| error("unknown key"))?;
+            let key = key(name).ok_or("unknown key")?;
             let pressed = match action {
                 "down" => true,
                 "up" => false,
-                _ => return Err(error("expected down or up")),
+                _ => return Err("expected down or up"),
             };
-            events.push_back(Event {
-                frame,
-                key,
-                pressed,
-            });
-        }
-        Ok(Self(events))
+            Ok(KeyEvent { key, pressed })
+        })
+        .map(Self)
     }
 
     pub fn inject(&mut self, frame: u64, keyboard: &mut Keyboard) {
-        while let Some(event) = self.0.pop_front_if(|event| event.frame == frame) {
+        while let Some((_, event)) = self.0.pop_front_if(|(when, _)| *when == frame) {
             keyboard.key(event.key, event.pressed);
+        }
+    }
+}
+
+impl MouseReplay {
+    pub fn load(path: &Path) -> Result<Self, String> {
+        load(path, Self::parse)
+    }
+
+    fn parse(text: &str) -> Result<Self, String> {
+        events(text, |fields| {
+            let &[x, y, buttons] = fields else {
+                return Err("expected FRAME X Y BUTTONS");
+            };
+            let x = x
+                .parse::<i16>()
+                .ok()
+                .filter(|v| (0..320).contains(v))
+                .ok_or("expected X in 0..319")?;
+            let y = y
+                .parse::<i16>()
+                .ok()
+                .filter(|v| (0..200).contains(v))
+                .ok_or("expected Y in 0..199")?;
+            let buttons = buttons
+                .parse::<u8>()
+                .ok()
+                .filter(|v| *v < 4)
+                .ok_or("expected BUTTONS in 0..3")?;
+            Ok(MouseEvent { x, y, buttons })
+        })
+        .map(Self)
+    }
+
+    pub fn inject(&mut self, frame: u64, mouse: &mut Mouse) {
+        while let Some((_, event)) = self.0.pop_front_if(|(when, _)| *when == frame) {
+            mouse.point(event.x, event.y, event.buttons);
         }
     }
 }

@@ -383,6 +383,7 @@ dependencies = [
  "cpal",
  "m65c816",
  "minifb",
+ "objc2",
  "png",
 ]
 

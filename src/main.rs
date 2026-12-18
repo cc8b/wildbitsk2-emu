@@ -4,6 +4,7 @@ mod audio;
 mod board;
 mod keyboard;
 mod monitor;
+mod mouse;
 mod pgz;
 mod replay;
 mod sd;
@@ -12,7 +13,7 @@ mod video;
 
 use board::Board;
 use m65c816::Cpu;
-use minifb::{Key, KeyRepeat, ScaleMode, Window, WindowOptions};
+use minifb::{Key, KeyRepeat, MouseButton, MouseMode, ScaleMode, Window, WindowOptions};
 use monitor::{Monitor, Rotation};
 use std::{
     env, fs,
@@ -21,8 +22,8 @@ use std::{
     process::ExitCode,
 };
 
-const HELP: &str = "k2emu [PROGRAM.pgz] [--cpu-2x] [--flash FILE] [--font FILE] [--sd IMAGE]
-       [--turbo-key KEY] [--frames N] [--keys FILE] [--text] [--png FILE] [--rotate right|left]
+const HELP: &str = "k2emu [PROGRAM.pgz] [--cpu-2x] [--flash FILE] [--font FILE] [--sd IMAGE [--sd-out NEW]]
+       [--turbo-key KEY] [--frames N] [--keys FILE] [--mouse FILE] [--text] [--png FILE] [--rotate right|left]
        [--expect TEXT] [--check-basic] [--rgb-frames | --ram-frames START:LEN] [--wav FILE]
 
 Boot the Wildbits K2 MMU firmware, or cold-load a standalone PGZ.
@@ -32,6 +33,7 @@ Boot the Wildbits K2 MMU firmware, or cold-load a standalone PGZ.
 --frames N      Run headless and stop after N screen refreshes
 --turbo-key KEY Hold this key in the window to run four guest frames per display update
 --keys FILE     Before each frame, replay PS/2 events (e.g. 0 Left down)
+--mouse FILE    With --frames, replay PS/2 mouse samples (FRAME X Y BUTTONS)
 --text          Print the final text plane
 --png FILE      Save the final screen
 --wav FILE      With --frames, record the guest mixer at 48 kHz, PCM16 stereo
@@ -41,6 +43,7 @@ Boot the Wildbits K2 MMU firmware, or cold-load a standalone PGZ.
 --expect TEXT   Check a substring of the text plane
 --check-basic   Boot, type PRINT 1234 via PS/2 and check the output
 --sd IMAGE      Mount a private in-memory copy of a raw SD card
+--sd-out NEW    Save the final --sd image to a new file on successful exit
 K2EMU_FIRMWARE sets the directory for the default flash and font files.
 Close the window to exit. All keys except the optional turbo key go to the emulated K2.";
 
@@ -50,6 +53,8 @@ struct Options {
     flash: Option<PathBuf>,
     font: Option<PathBuf>,
     sd: Option<PathBuf>,
+    sd_out: Option<PathBuf>,
+    mouse: Option<PathBuf>,
     frames: Option<u64>,
     cpu_2x: bool,
     keys: Option<PathBuf>,
@@ -74,6 +79,8 @@ fn options() -> Result<Options, String> {
             "--flash" => opt.flash = Some(next()?.into()),
             "--font" => opt.font = Some(next()?.into()),
             "--sd" => opt.sd = Some(next()?.into()),
+            "--sd-out" => opt.sd_out = Some(next()?.into()),
+            "--mouse" => opt.mouse = Some(next()?.into()),
             "--png" => opt.png = Some(next()?.into()),
             "--wav" => opt.wav = Some(next()?.into()),
             "--rgb-frames" => opt.rgb_frames = true,
@@ -132,6 +139,12 @@ fn options() -> Result<Options, String> {
     if opt.keys.is_some() && opt.frames.is_none() {
         return Err("--keys requires --frames N".into());
     }
+    if opt.mouse.is_some() && opt.frames.is_none() {
+        return Err("--mouse requires --frames N".into());
+    }
+    if opt.sd_out.is_some() && opt.sd.is_none() {
+        return Err("--sd-out requires --sd IMAGE".into());
+    }
     if opt.wav.is_some() && opt.frames.is_none() {
         return Err("--wav requires --frames N".into());
     }
@@ -172,20 +185,33 @@ fn boot(opt: &Options) -> Result<(Board, Cpu), String> {
     let inputs = [
         opt.program.as_ref(),
         opt.keys.as_ref(),
+        opt.mouse.as_ref(),
         opt.sd.as_ref(),
         firmware.then_some(&flash_path),
         (firmware || opt.font.is_some()).then_some(&font_path),
     ];
-    for (flag, output) in [("--wav", &opt.wav), ("--png", &opt.png)] {
+    let outputs = [
+        ("--wav", &opt.wav),
+        ("--png", &opt.png),
+        ("--sd-out", &opt.sd_out),
+    ];
+    for (index, (flag, output)) in outputs.into_iter().enumerate() {
         if let Some(path) = output {
             if inputs.into_iter().flatten().any(|p| same_file(path, p)) {
                 return Err(format!("{flag} must differ from all input paths"));
             }
+            for (other, candidate) in &outputs[index + 1..] {
+                if candidate.as_ref().is_some_and(|p| same_file(path, p)) {
+                    return Err(format!("{flag} and {other} must use different paths"));
+                }
+            }
         }
     }
-    if let (Some(wav), Some(png)) = (&opt.wav, &opt.png) {
-        if same_file(wav, png) {
-            return Err("--wav and --png must use different paths".into());
+    if let Some(path) = &opt.sd_out {
+        match path.symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+            Ok(_) => return Err(format!("--sd-out requires a new file: {}", path.display())),
         }
     }
     let (flash, font) = if opt.program.is_some() {
@@ -304,6 +330,23 @@ fn check_basic(board: &mut Board, cpu: &mut Cpu) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(not(target_os = "macos"))]
+fn accepts_mouse(window: &mut Window) -> bool {
+    window.is_active()
+}
+
+#[cfg(target_os = "macos")]
+fn accepts_mouse(window: &mut Window) -> bool {
+    // minifb 0.28's Cocoa focus flag is inverted and can stay set after
+    // switching apps. Ask the actual key window before hiding the cursor.
+    let native = window
+        .get_window_handle()
+        .cast::<objc2::runtime::AnyObject>();
+    // SAFETY: minifb's macOS handle is the live NSWindow. The display loop
+    // runs on the main thread. isKeyWindow takes no arguments and returns BOOL.
+    unsafe { objc2::msg_send![native, isKeyWindow] }
+}
+
 fn play(
     board: &mut Board,
     cpu: &mut Cpu,
@@ -333,6 +376,7 @@ fn play(
         }
     };
     let mut rate = 0;
+    let mut cursor_hidden = false;
     while window.is_open() {
         let hz = if board.io[0x1001] & 1 != 0 { 70 } else { 60 };
         if audio_clock {
@@ -356,14 +400,40 @@ fn play(
                 board.keyboard.key(key, false);
             }
         }
+        let mouse = &mut board.keyboard.mouse;
+        let point = if mouse.enabled() && accepts_mouse(&mut window) {
+            window
+                .get_unscaled_mouse_pos(MouseMode::Discard)
+                .and_then(|p| monitor.bitmap_point(window.get_size(), p, hz == 70))
+        } else {
+            None
+        };
+        if let Some((x, y)) = point {
+            let buttons = u8::from(window.get_mouse_down(MouseButton::Left))
+                | (u8::from(window.get_mouse_down(MouseButton::Right)) << 1);
+            mouse.point(x, y, buttons);
+        } else {
+            mouse.release();
+        }
+        // macOS counts each hide, so only call it on transitions.
+        if cursor_hidden != point.is_some() {
+            cursor_hidden = point.is_some();
+            window.set_cursor_visibility(!cursor_hidden);
+        }
         board.audio.set_playback_speed(speed);
         for _ in 0..speed {
             board.frame(cpu);
         }
         monitor.render(board);
-        window
-            .update_with_buffer(monitor.pixels(), width, height)
-            .map_err(|e| e.to_string())?;
+        if let Err(e) = window.update_with_buffer(monitor.pixels(), width, height) {
+            if cursor_hidden {
+                window.set_cursor_visibility(true);
+            }
+            return Err(e.to_string());
+        }
+    }
+    if cursor_hidden {
+        window.set_cursor_visibility(true);
     }
     Ok(())
 }
@@ -374,6 +444,12 @@ fn run() -> Result<(), String> {
         .keys
         .as_deref()
         .map(replay::Replay::load)
+        .transpose()?
+        .unwrap_or_default();
+    let mut pointer = opt
+        .mouse
+        .as_deref()
+        .map(replay::MouseReplay::load)
         .transpose()?
         .unwrap_or_default();
     let (mut board, mut cpu) = boot(&opt)?;
@@ -393,6 +469,7 @@ fn run() -> Result<(), String> {
         let mut stream = binary.then(|| io::stdout().lock());
         for frame in 0..opt.frames.unwrap_or(0) {
             replay.inject(frame, &mut board.keyboard);
+            pointer.inject(frame, &mut board.keyboard.mouse);
             board.frame(&mut cpu);
             board
                 .audio
@@ -447,6 +524,20 @@ fn run() -> Result<(), String> {
     if let Some(expected) = &opt.expect {
         if !screen(&board).contains(expected) {
             return Err(format!("missing screen text {expected:?}"));
+        }
+    }
+    if let Some(path) = &opt.sd_out {
+        // Recheck exclusivity atomically at shutdown. Another process may
+        // have created a file here during the interactive session.
+        let mut file =
+            fs::File::create_new(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        if let Err(e) = file
+            .write_all(board.card.image())
+            .and_then(|()| file.sync_all())
+        {
+            drop(file);
+            let _ = fs::remove_file(path);
+            return Err(format!("{}: {e}", path.display()));
         }
     }
     Ok(())

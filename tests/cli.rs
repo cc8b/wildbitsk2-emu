@@ -73,8 +73,12 @@ fn program(width: usize) -> Vec<u8> {
         code.extend(addr.to_le_bytes());
     }
     code.push(0xdb);
+    pgz(width, &code)
+}
+
+fn pgz(width: usize, code: &[u8]) -> Vec<u8> {
     let mut bytes = vec![if width == 3 { b'Z' } else { b'z' }];
-    for segment in [code.as_slice(), &[]] {
+    for segment in [code, &[]] {
         bytes.extend(&0x2000u32.to_le_bytes()[..width]);
         bytes.extend(&(segment.len() as u32).to_le_bytes()[..width]);
         bytes.extend(segment);
@@ -615,4 +619,136 @@ fn doubled_cpu_preserves_video_and_sound_duration() {
         fs::metadata(dir.0.join("two.wav")).unwrap().len(),
         44 + 1600 * 4
     );
+}
+
+#[test]
+fn mouse_and_keys_reach_separate_ps2_fifos_on_the_same_refresh() {
+    let dir = WorkDir::new();
+    let code = [
+        0xa9, 0xf4, 0x8d, 0x41, 0xd6, // enable mouse reports
+        0xa9, 8, 0x8d, 0x40, 0xd6, 0x9c, 0x40, 0xd6, 0xad, 0x43, 0xd6, 0x8d, 0x00,
+        0x03, // response at $0300
+        0xad, 0x44, 0xd6, 0x29, 1, 0xd0, 6, // keyboard empty?
+        0xad, 0x42, 0xd6, 0x8d, 0x01, 0x03, // key at $0301
+        0xad, 0x44, 0xd6, 0x29, 2, 0xd0, 0xec, // mouse empty?
+        0xad, 0x43, 0xd6, 0x8d, 0x02, 0x03, // packet at $0302
+        0xad, 0x43, 0xd6, 0x8d, 0x03, 0x03, 0xad, 0x43, 0xd6, 0x8d, 0x04, 0x03, 0x80, 0xd8,
+    ];
+    fs::write(dir.0.join("input.pgz"), pgz(3, &code)).unwrap();
+    fs::write(dir.0.join("keys"), "1 A down\n3 Space down\n").unwrap();
+    fs::write(
+        dir.0.join("mouse"),
+        "0 162 99 0\n1 159 104 1 # Drag\n\n2 159 104 2\n3 159 104 0\n",
+    )
+    .unwrap();
+    let out = dir.run(&[
+        "input.pgz",
+        "--frames",
+        "4",
+        "--mouse",
+        "mouse",
+        "--keys",
+        "keys",
+        "--ram-frames",
+        "768:5",
+    ]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        out.stdout,
+        [
+            0xfa, 0, 8, 2, 1, 0xfa, 0x1c, 0x39, 0xfd, 0xfb, 0xfa, 0x1c, 10, 0, 0, 0xfa, 0x29, 8, 0,
+            0,
+        ]
+    );
+}
+
+#[test]
+fn mouse_replays_are_validated_before_boot_and_protected_from_overwrite() {
+    let dir = WorkDir::new();
+    dir.reject(&["--mouse", "points"], "--mouse requires --frames");
+    let args = ["--frames", "1", "--mouse", "points"];
+    dir.reject(&args, "points");
+    for invalid in [
+        "2 0 0 1",
+        "3 320 0 2",
+        "4 -1 0 0",
+        "4 0 200 0",
+        "5 0 -1 2",
+        "5 0 0 4",
+        "5 0 0 -1",
+        "5 0 0",
+        "5 0 0 0 extra",
+    ] {
+        fs::write(dir.0.join("points"), format!("3 319 199 3\n{invalid}")).unwrap();
+        dir.reject(&args, "points:2:");
+    }
+    fs::write(dir.0.join("points"), "0 0 0 0").unwrap();
+    dir.reject(
+        &[&args[..], &["--png", "./points"]].concat(),
+        "must differ from all input paths",
+    );
+}
+
+#[test]
+fn sd_out_exports_guest_sector_writes_and_preserves_the_original() {
+    let dir = WorkDir::new();
+    // Select card, leave idle via CMD55/ACMD41, write sector 1 with CMD24.
+    let mut code = vec![0xa9, 1, 0x8d, 0, 0xdd];
+    let mut spi = vec![
+        0x77, 0, 0, 0, 0, 1, 0xff, 0x69, 0x40, 0, 0, 0, 1, 0xff, 0x58, 0, 0, 0, 1, 1, 0xff, 0xfe,
+    ];
+    let payload: Vec<_> = (0u8..=255).cycle().take(512).collect();
+    spi.extend(&payload);
+    spi.extend([0xff, 0xff, 0xff, 0xff]); // CRC and response
+    for byte in spi {
+        code.extend([0xa9, byte, 0x8d, 1, 0xdd]);
+    }
+    code.push(0xdb);
+    fs::write(dir.0.join("write.pgz"), pgz(3, &code)).unwrap();
+    fs::write(dir.0.join("card.img"), [0x5a; 1024]).unwrap();
+    let args = ["write.pgz", "--frames", "1", "--sd", "card.img"];
+    let run = dir.run(&args);
+    assert!(run.status.success(), "{run:?}");
+    assert_eq!(fs::read(dir.0.join("card.img")).unwrap(), [0x5a; 1024]);
+    let export = [&args[..], &["--sd-out", "saved.img"]].concat();
+    dir.reject(
+        &[&export[..], &["--expect", "missing"]].concat(),
+        "missing screen text",
+    );
+    assert!(!dir.0.join("saved.img").exists());
+    let run = dir.run(&export);
+    assert!(run.status.success(), "{run:?}");
+    assert_eq!(fs::read(dir.0.join("card.img")).unwrap(), [0x5a; 1024]);
+    let saved = fs::read(dir.0.join("saved.img")).unwrap();
+    assert_eq!(&saved[..512], &[0x5a; 512]);
+    assert_eq!(saved[512..], payload);
+}
+
+#[test]
+fn sd_out_never_overwrites_an_existing_path_or_shares_an_output() {
+    let dir = WorkDir::new();
+    dir.reject(&["--sd-out", "saved.img"], "--sd-out requires --sd");
+    fs::write(dir.0.join("boot.pgz"), program(3)).unwrap();
+    fs::write(dir.0.join("card.img"), [0; 512]).unwrap();
+    fs::write(dir.0.join("other.img"), b"keep").unwrap();
+    let args = ["boot.pgz", "--frames", "1", "--sd", "card.img", "--sd-out"];
+    dir.reject(
+        &[&args[..], &["./card.img"]].concat(),
+        "must differ from all input paths",
+    );
+    dir.reject(&[&args[..], &["other.img"]].concat(), "requires a new file");
+    assert_eq!(fs::read(dir.0.join("other.img")).unwrap(), b"keep");
+    for flag in ["--png", "--wav"] {
+        dir.reject(
+            &[&args[..], &["saved.img", flag, "./saved.img"]].concat(),
+            "must use different paths",
+        );
+        assert!(!dir.0.join("saved.img").exists());
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("missing", dir.0.join("link.img")).unwrap();
+        dir.reject(&[&args[..], &["link.img"]].concat(), "requires a new file");
+        assert!(!dir.0.join("missing").exists());
+    }
 }
