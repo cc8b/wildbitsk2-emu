@@ -23,7 +23,7 @@ use std::{
 };
 
 const HELP: &str = "k2emu [PROGRAM.pgz] [--cpu-2x] [--flash FILE] [--font FILE] [--sd IMAGE [--sd-out NEW]]
-       [--turbo-key KEY] [--frames N] [--keys FILE] [--mouse FILE] [--text] [--png FILE] [--rotate right|left]
+       [--turbo-key KEY] [--frames N] [--keys FILE] [--mouse FILE] [--text] [--png FILE] [--crop-200] [--rotate right|left]
        [--expect TEXT] [--check-basic] [--rgb-frames | --ram-frames START:LEN] [--wav FILE]
 
 Boot the Wildbits K2 MMU firmware, or cold-load a standalone PGZ.
@@ -39,6 +39,7 @@ Boot the Wildbits K2 MMU firmware, or cold-load a standalone PGZ.
 --wav FILE      With --frames, record the guest mixer at 48 kHz, PCM16 stereo
 --rgb-frames    With --frames, stream every frame as RGB24 to stdout
 --ram-frames START:LEN   Stream a physical RAM range per refresh (decimal bytes)
+--crop-200      Show the center 640 by 400 dots for a 320 by 200 program
 --rotate DIR    Turn the display and image outputs 90 degrees right or left
 --expect TEXT   Check a substring of the text plane
 --check-basic   Boot, type PRINT 1234 via PS/2 and check the output
@@ -63,6 +64,7 @@ struct Options {
     rgb_frames: bool,
     ram_frames: Option<std::ops::Range<usize>>,
     rotation: Rotation,
+    crop_200: bool,
     expect: Option<String>,
     text: bool,
     check_basic: bool,
@@ -75,6 +77,7 @@ fn options() -> Result<Options, String> {
     while let Some(arg) = args.next() {
         let mut next = || args.next().ok_or_else(|| format!("{arg} requires a value"));
         match arg.as_str() {
+            "--crop-200" => opt.crop_200 = true,
             "--cpu-2x" => opt.cpu_2x = true,
             "--flash" => opt.flash = Some(next()?.into()),
             "--font" => opt.font = Some(next()?.into()),
@@ -453,7 +456,7 @@ fn run() -> Result<(), String> {
         .transpose()?
         .unwrap_or_default();
     let (mut board, mut cpu) = boot(&opt)?;
-    let mut monitor = Monitor::new(opt.rotation);
+    let mut monitor = Monitor::new(opt.rotation, opt.crop_200);
     let mut rgb = Vec::new();
     if opt.check_basic {
         check_basic(&mut board, &mut cpu)?;

@@ -24,6 +24,11 @@ When a guest enables its [PS/2 mouse](docs/mouse.md), move the pointer over
 the bitmap to use the guest cursor. Pointer tracking follows window size
 and rotation. Leaving the bitmap or switching windows releases both buttons.
 
+For a 320 × 200 program, add `--crop-200` to show just its 640 × 400
+active dots. This removes the 40 scanlines above and below the picture
+before rotation. The window, mouse, PNGs and RGB streams use the same
+view. The default remains 640 × 480 for full-height programs.
+
 Pass `--cpu-2x` for a 12.6 MHz CPU budget in either runner. It gives the
 CPU 400 clocks per line, preserving the video refresh, raster position,
 timer rates and sound pitch. The default remains 6.3 MHz. This option

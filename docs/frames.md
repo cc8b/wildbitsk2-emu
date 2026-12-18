@@ -5,10 +5,12 @@ The emulator renders after each refresh, including the first, and writes
 one complete frame to standard output. The run summary goes to standard
 error. A run with zero refreshes produces an empty stream.
 
-Each frame contains **921,600 bytes**. Pixels are packed RGB24 with an
+By default each frame contains **921,600 bytes**. Pixels are packed RGB24 with an
 8-bit red, green and blue value in that order. Read left to right, then
 top to bottom. There are no headers, separators or padding. The default
 size is 640 × 480. [Turning the monitor](rotate.md) changes it to 480 × 640.
+With `--crop-200` each frame contains **768,000 bytes** at 640 × 400
+or 400 × 640 when rotated. Adjust the frame size in the example accordingly.
 
 This example prints one checksum per frame while keeping only a single
 frame in memory. Save `input.keys` using the [replay format](keys.md).

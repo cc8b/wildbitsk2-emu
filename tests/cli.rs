@@ -97,6 +97,23 @@ fn turning_the_monitor_moves_the_top_left_dot_but_preserves_guest_text_and_time(
     check_screen(&["--rotate", "left"], 480, 640, 0, 638);
 }
 
+#[test]
+fn crop_200_outputs_the_center_rows_without_changing_the_default_raster() {
+    let dir = WorkDir::new();
+    fs::write(dir.0.join("demo.pgz"), program(3)).unwrap();
+    let args = ["demo.pgz", "--frames", "1", "--rgb-frames"];
+    let full = dir.run(&args);
+    let mut cropped = args.to_vec();
+    cropped.extend(["--crop-200", "--png", "crop.png"]);
+    let active = dir.run(&cropped);
+    assert!(full.status.success() && active.status.success());
+    assert_eq!(active.stdout.len(), 640 * 400 * 3);
+    assert_eq!(active.stdout, &full.stdout[40 * 640 * 3..440 * 640 * 3]);
+    let png = fs::read(dir.0.join("crop.png")).unwrap();
+    assert_eq!(&png[16..20], &640u32.to_be_bytes());
+    assert_eq!(&png[20..24], &400u32.to_be_bytes());
+}
+
 fn check_screen(rotation: &[&str], width: usize, height: usize, x: usize, y: usize) {
     let dir = WorkDir::new();
     fs::write(dir.0.join("boot.pgz"), program(3)).unwrap();
