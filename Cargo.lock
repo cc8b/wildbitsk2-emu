@@ -380,6 +380,7 @@ dependencies = [
 name = "k2emu"
 version = "0.1.0"
 dependencies = [
+ "cc",
  "cpal",
  "m65c816",
  "minifb",

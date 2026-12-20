@@ -3,11 +3,17 @@
 //! https://github.com/pweingar/C256jrManual/blob/main/tex/f256jr_ref.pdf
 //! Only interactive sessions open the host device. A headless replay
 //! synthesizes samples only if the caller explicitly requests a WAV.
+#[cfg(any(feature = "midi", feature = "opl3"))]
+mod chips;
+mod midi;
 mod wav;
 
 #[derive(Default)]
 pub struct Audio {
     mixer: synth::Mixer,
+    midi: midi::Port,
+    #[cfg(feature = "midi")]
+    rendering: bool,
     recorder: Option<wav::Recorder>,
     #[cfg(feature = "sound")]
     device: Option<playback::Output>,
@@ -18,6 +24,10 @@ impl Audio {
     pub fn start(&mut self) -> Result<(), String> {
         if self.device.is_none() {
             self.device = Some(playback::Output::open()?);
+            #[cfg(feature = "midi")]
+            {
+                self.rendering = true;
+            }
         }
         Ok(())
     }
@@ -48,8 +58,16 @@ impl Audio {
         let _ = frames_per_update;
     }
 
+    pub fn midi_read(&self, addr: u16) -> u8 {
+        self.midi.read(addr)
+    }
+
     pub fn write(&mut self, addr: u16, data: u8) {
-        self.mixer.write(addr, data);
+        if addr == 0xdda1 {
+            self.midi.write(data);
+        } else {
+            self.mixer.write(addr, data);
+        }
     }
 
     pub fn advance(&mut self, cycles: u32) {
@@ -60,10 +78,20 @@ impl Audio {
         if let Some(output) = &mut self.recorder {
             output.advance(&mut self.mixer, cycles);
         }
+        if let Some(_byte) = self.midi.advance(cycles) {
+            #[cfg(feature = "midi")]
+            if self.rendering {
+                self.mixer.chips.write_midi(_byte);
+            }
+        }
     }
 
     pub fn record(&mut self, path: &std::path::Path) -> std::io::Result<()> {
         self.recorder = Some(wav::Recorder::new(path)?);
+        #[cfg(feature = "midi")]
+        {
+            self.rendering = true;
+        }
         Ok(())
     }
 
@@ -83,6 +111,8 @@ impl Audio {
 }
 
 mod synth {
+    #[cfg(any(feature = "midi", feature = "opl3"))]
+    use super::chips;
     // Two decibels of attenuation per step, with 15 reserved for mute.
     const LEVEL: [f32; 16] = [
         1.0, 0.794328, 0.630957, 0.501187, 0.398107, 0.316228, 0.251189, 0.199526, 0.158489,
@@ -200,11 +230,15 @@ mod synth {
         right: Chip,
         stereo: bool,
         buzzer: bool,
+        #[cfg(any(feature = "midi", feature = "opl3"))]
+        pub(super) chips: chips::Chips,
     }
 
     impl Mixer {
         pub(super) fn write(&mut self, addr: u16, data: u8) {
             match addr {
+                #[cfg(feature = "opl3")]
+                0xd580..=0xd583 => self.chips.write_opl((addr - 0xd580) as u8, data),
                 0xd600 => self.left.write(data),
                 0xd608 => {
                     self.left.write(data);
@@ -236,7 +270,42 @@ mod synth {
     const GCD: u64 = 500;
     const SAMPLE: u64 = CPU_HZ * (PSG_HZ / GCD);
 
+    #[cfg(any(feature = "midi", feature = "opl3"))]
+    struct RenderClock {
+        left: u64,
+        period: u64,
+        remainder: u64,
+        phase: u64,
+    }
+
+    #[cfg(any(feature = "midi", feature = "opl3"))]
+    impl RenderClock {
+        fn new(rate: u32) -> Self {
+            let units = SAMPLE * u64::from(rate) * chips::DIVIDER;
+            let period = units / chips::CRYSTAL;
+            let remainder = units % chips::CRYSTAL;
+            Self {
+                period,
+                remainder,
+                left: period,
+                phase: remainder,
+            }
+        }
+
+        fn advance(&mut self, span: u64, chips: &mut chips::Chips) {
+            self.left -= span;
+            if self.left == 0 {
+                chips.tick();
+                self.phase += self.remainder;
+                self.left = self.period + self.phase / chips::CRYSTAL;
+                self.phase %= chips::CRYSTAL;
+            }
+        }
+    }
+
     pub(super) struct Clock {
+        #[cfg(any(feature = "midi", feature = "opl3"))]
+        render: RenderClock,
         cpu_cycle: u64,
         chip_tick: u64,
         chip_left: u64,
@@ -253,6 +322,8 @@ mod synth {
             let chip_tick = (CPU_HZ / GCD) * 16 * u64::from(rate);
             Self {
                 cpu_cycle: (PSG_HZ / GCD) * u64::from(rate),
+                #[cfg(any(feature = "midi", feature = "opl3"))]
+                render: RenderClock::new(rate),
                 chip_tick,
                 chip_left: chip_tick,
                 sample_left: SAMPLE,
@@ -286,7 +357,15 @@ mod synth {
             let mut left = u64::from(cycles) * self.cpu_cycle;
             while left > 0 {
                 let span = left.min(self.chip_left).min(self.sample_left);
-                for (value, area) in mixer.levels().into_iter().zip(&mut self.area) {
+                let levels = mixer.levels();
+                #[cfg(any(feature = "midi", feature = "opl3"))]
+                let (span, levels) = {
+                    let span = span.min(self.render.left);
+                    let [l, r] = mixer.chips.level;
+                    self.render.advance(span, &mut mixer.chips);
+                    (span, [levels[0] + l, levels[1] + r])
+                };
+                for (value, area) in levels.into_iter().zip(&mut self.area) {
                     *area += f64::from(value) * span as f64;
                 }
                 left -= span;
@@ -540,10 +619,10 @@ mod playback {
     }
 
     const fn reserve(rate: u32) -> usize {
-        (rate / 24) as usize
+        (rate / 10) as usize
     }
 
-    // Wait only for samples above the 42 ms reserve. Bound a single
+    // Wait only for samples above the 100 ms reserve. Bound a single
     // sleep so a disconnected device cannot block the window event loop.
     fn frame_delay(queued: usize, rate: u32) -> Duration {
         let extra = queued.saturating_sub(reserve(rate));
@@ -568,7 +647,7 @@ mod playback {
             if config.channels == 0 || rate == 0 {
                 return Err("invalid audio output configuration".into());
             }
-            let queue = Arc::new(Queue::new(rate as usize / 12));
+            let queue = Arc::new(Queue::new(reserve(rate) * 2));
             // Prefill the same reserve used by the playback clock.
             for _ in 0..reserve(rate) {
                 queue.push([0.0; 2]);
@@ -651,7 +730,7 @@ mod playback {
                     + if frame % 30 == 0 { 550 } else { 140 };
                 assert!(queued >= consumed);
                 queued = queued - consumed + (rate / hz) as usize;
-                assert!(queued < (rate / 12) as usize);
+                assert!(queued < reserve(rate) * 2);
             }
             assert_eq!(frame_delay(0, rate), Duration::ZERO);
             assert_eq!(frame_delay(rate as usize, rate), Duration::from_millis(20));

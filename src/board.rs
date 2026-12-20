@@ -189,6 +189,7 @@ impl Board {
             }
             0x16a7 => 0x11, // K2 board ID, distinct from the original K
             0x1d00..=0x1d01 => self.card.read(addr),
+            0x1da0..=0x1da5 => self.audio.midi_read(addr),
             0x1e10..=0x1e1b => self.math(port),
             _ => self.io[port],
         }
@@ -200,9 +201,9 @@ impl Board {
             return;
         }
         match port {
-            0x1600 | 0x1608 | 0x1610 | 0x16a0 | 0x16a1 => {
-                // Finish the preceding level before changing the PSG or
-                // piezo. Two writes in one line can be an entire pulse.
+            0x1580..=0x1583 | 0x1600 | 0x1608 | 0x1610 | 0x16a0 | 0x16a1 | 0x1da1 => {
+                // Finish the preceding level before changing audio ports.
+                // Two writes in one line can be an entire pulse.
                 // As for raster reads, column marks the instruction start.
                 let elapsed = u32::from(self.column) / 4;
                 self.audio.advance(elapsed - self.audio_clocks);

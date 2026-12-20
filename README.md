@@ -126,9 +126,24 @@ target/release/k2emu --frames 150 --expect SuperBASIC --text --png build/ready.p
 ### Live sound
 
 The audio device sets the pace while you play. The emulator keeps about
-42 ms of samples in reserve. When the window takes longer to draw, the
+100 ms of samples in reserve. When the window takes longer to draw, the
 next wait gets shorter so late frames do not gradually empty the queue.
 If the audio device cannot open, the display timer runs at 60 or 70 Hz.
+
+`make build` enables the following synths when available. A plain Cargo
+build keeps the PSG and piezo path. Use Cargo features `midi` and `opl3`
+to select the optional backends explicitly.
+
+- MIDI OUT at $DDA1 feeds a local General MIDI instrument at the serial
+  port rate. The macOS build uses the Apple DLS synth. Other hosts need
+  FluidSynth 2.2 or later, its development files and a GM SoundFont.
+  Set `K2_SOUNDFONT` to a local bank to override the default. The monitor
+  approximates the SAM2695. Device-specific effects can differ and no
+  messages are sent to external devices.
+- The OPL3 backend builds the YMF262 from the sibling X16 emulator's
+  vendored ymfm sources. For a separate checkout, set `YMFM_SRC` to
+  the directory containing `ymfm_opl.cpp` and pass `--features opl3`
+  to Cargo. Both register banks feed the same stereo mixer as the PSGs.
 
 ### Record audio during a replay
 
@@ -136,7 +151,7 @@ If the audio device cannot open, the display timer runs at 60 or 70 Hz.
 target/release/k2emu demo.pgz --frames 600 --keys input.keys --wav replay.wav
 ```
 
-`--wav FILE` records the PSG pair and piezo at 48 kHz as signed 16-bit
+`--wav FILE` records the enabled voices at 48 kHz as signed 16-bit
 stereo PCM. It uses the same mixer as the live window and works in a
 `--no-default-features` build. Each 60 Hz refresh produces 800 stereo
 sample pairs. A change to 70 Hz preserves fractional samples between
@@ -159,13 +174,13 @@ are replaced.
 | Video | Text, font RAM, palettes, cursor, borders, bitmaps, tilemaps and 64 sprites. The output is 640 × 480 with the 400-line mode centered. |
 | Timing | 6.3 or 12.6 MHz, 200 or 400 clocks per scanline, 525 or 450 lines, frame and line IRQs, interval timers and an emulated RTC |
 | Devices | PS/2 keyboard and two-button mouse, SDHC over SPI, DMA fill and copy, arithmetic registers and deterministic random data |
-| Sound | Stereo SN76489 pair, mono routing and piezo output through CPAL |
+| Sound | Stereo SN76489 pair, mono routing, piezo, optional YMF262 and MIDI OUT monitor |
 
 This is a development emulator. It samples video at frame end, so mid-frame
 palette and layer changes cannot reproduce raster effects. DMA and SPI transfers
 complete synchronously. The real-time clock starts from a fixed date.
 Extended video modes, the integrated keyboard matrix, joystick,
-SID, OPL and MIDI are outside the current model. Timing-sensitive programs
+SID, OPL timers, MIDI IN and SysEx are outside the current model. Timing-sensitive programs
 still need checks on hardware.
 
 The [F256 programming manual](https://github.com/pweingar/C256jrManual/blob/main/tex/f256jr_ref.pdf)

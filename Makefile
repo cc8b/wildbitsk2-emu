@@ -9,10 +9,18 @@ endif
 CARGO ?= cargo
 PYTHON ?= python3
 K2EMU := target/release/k2emu
+ifneq ($(wildcard ../../emulator/src/extern/ymfm/src/ymfm_opl.cpp),)
+SYNTHS += --features opl3
+endif
+ifeq ($(shell uname -s),Darwin)
+SYNTHS += --features midi
+else ifeq ($(shell pkg-config --atleast-version=2.2 fluidsynth 2>/dev/null && echo yes),yes)
+SYNTHS += --features midi
+endif
 
 .PHONY: build run firmware test test-basic check
 build:
-	$(CARGO) build --release --locked
+	$(CARGO) build --release --locked $(SYNTHS)
 
 firmware:
 	$(PYTHON) -B firmware.py
@@ -22,7 +30,7 @@ run: build firmware
 
 test:
 	$(PYTHON) -B test_firmware.py
-	$(CARGO) test --release --locked
+	$(CARGO) test --release --locked $(SYNTHS)
 
 test-basic: build firmware
 	$(K2EMU) --check-basic --png build/boot.png
