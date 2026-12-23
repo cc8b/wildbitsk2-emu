@@ -401,6 +401,46 @@ fn wav_records_psg_samples_at_the_guest_rate_without_a_device() {
 }
 
 #[test]
+fn wav_records_a_guest_stream_through_the_vs1053_ports() {
+    let dir = WorkDir::new();
+    let mut code = vec![
+        0xa2, 0, // LDX #0
+        0xbd, 0x0c, 0x20, // LDA $200C,X
+        0x8d, 0x07, 0xd7, // STA $D707
+        0xe8, 0xd0, 0xf7, 0xdb, // INX, BNE, STP
+    ];
+    // An 8 kHz mono stream of unlimited length, then a 1 kHz square wave
+    code.extend(b"RIFF\xff\xff\xff\xffWAVEfmt \x10\0\0\0\x01\0\x01\0");
+    code.extend(b"\x40\x1f\0\0\x40\x1f\0\0\x01\0\x08\0data\xff\xff\xff\xff");
+    code.extend((0..212).map(|i| if i % 8 < 4 { 0x40 } else { 0xc0 }));
+    let mut image = vec![
+        b'Z',
+        0,
+        0x20,
+        0,
+        code.len() as u8,
+        (code.len() >> 8) as u8,
+        0,
+    ];
+    image.extend(code);
+    image.extend([0, 0x20, 0, 0, 0, 0]);
+    fs::write(dir.0.join("stream.pgz"), image).unwrap();
+    let output = dir.run(&["stream.pgz", "--frames", "6", "--wav", "out.wav"]);
+    assert!(output.status.success(), "{output:?}");
+    let wav = fs::read(dir.0.join("out.wav")).unwrap();
+    let left: Vec<i16> = wav[44..]
+        .chunks_exact(4)
+        .map(|p| i16::from_le_bytes([p[0], p[1]]))
+        .collect();
+    let rising = left.windows(2).filter(|w| w[0] < 0 && w[1] >= 0).count();
+    assert!((25..=27).contains(&rising), "{rising} cycles in 26.5 ms");
+    assert!(
+        left[4000..].iter().all(|v| v.abs() < 8),
+        "silent at the end"
+    );
+}
+
+#[test]
 fn wav_uses_actual_scanline_counts_and_keeps_partial_samples() {
     let dir = WorkDir::new();
     let mut pgz = program(3);

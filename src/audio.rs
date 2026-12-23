@@ -3,12 +3,15 @@
 //! https://github.com/pweingar/C256jrManual/blob/main/tex/f256jr_ref.pdf
 //! Only interactive sessions open the host device. A headless replay
 //! synthesizes samples only if the caller explicitly requests a WAV.
+//! The VS1053b decoder in vs1053.rs is mixed in at the output rate.
+mod vs1053;
 mod wav;
 
 #[derive(Default)]
 pub struct Audio {
     mixer: synth::Mixer,
     recorder: Option<wav::Recorder>,
+    unheard: u64,
     #[cfg(feature = "sound")]
     device: Option<playback::Output>,
 }
@@ -41,7 +44,21 @@ impl Audio {
         self.mixer.write(addr, data);
     }
 
+    pub fn read(&self, addr: u16) -> u8 {
+        self.mixer.decoder.read(addr)
+    }
+
     pub fn advance(&mut self, cycles: u32) {
+        self.mixer.decoder.advance(cycles);
+        if !self.has_output() {
+            // The decoder consumes its queue at the same pace unheard, so a
+            // guest that waits for room sees the same timing in every mode.
+            self.unheard += u64::from(cycles) * 48_000;
+            while self.unheard >= synth::CPU_HZ {
+                self.unheard -= synth::CPU_HZ;
+                self.mixer.decoder.sample(48_000);
+            }
+        }
         #[cfg(feature = "sound")]
         if let Some(output) = &mut self.device {
             output.advance(&mut self.mixer, cycles);
@@ -49,6 +66,14 @@ impl Audio {
         if let Some(output) = &mut self.recorder {
             output.advance(&mut self.mixer, cycles);
         }
+    }
+
+    fn has_output(&self) -> bool {
+        #[cfg(feature = "sound")]
+        if self.device.is_some() {
+            return true;
+        }
+        self.recorder.is_some()
     }
 
     pub fn record(&mut self, path: &std::path::Path) -> std::io::Result<()> {
@@ -72,6 +97,8 @@ impl Audio {
 }
 
 mod synth {
+    use super::vs1053::Vs1053;
+
     // Two decibels of attenuation per step, with 15 reserved for mute.
     const LEVEL: [f32; 16] = [
         1.0, 0.794328, 0.630957, 0.501187, 0.398107, 0.316228, 0.251189, 0.199526, 0.158489,
@@ -189,6 +216,7 @@ mod synth {
         right: Chip,
         stereo: bool,
         buzzer: bool,
+        pub(super) decoder: Vs1053,
     }
 
     impl Mixer {
@@ -202,6 +230,7 @@ mod synth {
                 0xd610 => self.right.write(data),
                 0xd6a0 => self.buzzer = data & 16 != 0,
                 0xd6a1 => self.stereo = data & 4 != 0,
+                0xd700..=0xd707 => self.decoder.write(addr, data),
                 _ => {}
             }
         }
@@ -220,7 +249,7 @@ mod synth {
 
     // Integer time units put CPU writes, PSG edges and host samples on
     // one timeline. Divide both clocks by their GCD to keep counters small.
-    const CPU_HZ: u64 = 6_300_000;
+    pub(super) const CPU_HZ: u64 = 6_300_000;
     const PSG_HZ: u64 = 3_579_500;
     const GCD: u64 = 500;
     const SAMPLE: u64 = CPU_HZ * (PSG_HZ / GCD);
@@ -233,6 +262,7 @@ mod synth {
         area: [f64; 2],
         dc: [f32; 2],
         filter: f32,
+        rate: u32,
     }
 
     impl Clock {
@@ -246,6 +276,7 @@ mod synth {
                 area: [0.0; 2],
                 dc: [0.0; 2],
                 filter: 1.0 - (-std::f32::consts::TAU * 12.0 / rate as f32).exp(),
+                rate,
             }
         }
 
@@ -272,13 +303,13 @@ mod synth {
                     self.chip_left = self.chip_tick;
                 }
                 if self.sample_left == 0 {
-                    let mut sample = [0.0; 2];
+                    let mut sample = mixer.decoder.sample(self.rate);
                     for (i, channel) in sample.iter_mut().enumerate() {
                         // AC coupling removes the steady offset of periodic
                         // noise and lets the one-bit buzzer settle to silence.
                         let value = (self.area[i] / SAMPLE as f64) as f32;
                         self.dc[i] += self.filter * (value - self.dc[i]);
-                        *channel = (value - self.dc[i]).clamp(-1.0, 1.0);
+                        *channel = (*channel + value - self.dc[i]).clamp(-1.0, 1.0);
                     }
                     emit(sample);
                     self.area = [0.0; 2];

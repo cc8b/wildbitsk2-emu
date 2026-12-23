@@ -176,6 +176,7 @@ impl Board {
                 self.rng.to_le_bytes()[port & 1]
             }
             0x16a7 => 0x11, // K2 board ID, distinct from the original K
+            0x1700..=0x1707 => self.audio.read(addr),
             0x1d00..=0x1d01 => self.card.read(addr),
             0x1e10..=0x1e1b => self.math(port),
             _ => self.io[port],
@@ -194,6 +195,7 @@ impl Board {
             }
             0x1650..=0x165f | 0x1690..=0x169f => self.timers.write(addr, val),
             PENDING..=0x1662 => self.io[port] &= !val,
+            0x1700..=0x1707 => self.audio.write(addr, val),
             0x1d00..=0x1d01 => self.card.write(addr, val),
             0x1f00 if val & 0x81 == 0x81 => {
                 self.io[port] = val;
