@@ -10,6 +10,7 @@ m65c816 = "0.2.4"
 minifb = { version = "0.28", default-features = false, features = ["x11"] }
 png = "0.17"
 cpal = { version = "0.16", optional = true }
+nanomp3-core = { version = "0.2.0", default-features = false }
 
 [features]
 default = ["sound"]

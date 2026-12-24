@@ -101,7 +101,7 @@ If the audio device cannot open, the display timer runs at 60 or 70 Hz.
 target/release/k2emu demo.pgz --frames 600 --keys input.keys --wav replay.wav
 ```
 
-`--wav FILE` records the PSG pair and piezo at 48 kHz as signed 16-bit
+`--wav FILE` records the PSG pair, piezo and VS1053b at 48 kHz as signed 16-bit
 stereo PCM. It uses the same mixer as the live window and works in a
 `--no-default-features` build. Each 60 Hz refresh produces 800 stereo
 sample pairs. A change to 70 Hz preserves fractional samples between
@@ -112,6 +112,12 @@ present, recording begins after the firmware check. Add `--rgb-frames`
 to capture the same interval on the video pipe. Use separate paths for
 the WAV, PNG and all input files. An existing output file is replaced.
 
+### VS1053b streams
+
+A program sends a whole WAV or MP3 file to $D707 and checks $D704–$D705
+for room. See [docs/vs1053.md](docs/vs1053.md) for the ports, the supported
+formats and what is still a guess.
+
 ## Hardware coverage
 
 | Component | Current model |
@@ -120,7 +126,7 @@ the WAV, PNG and all input files. An existing output file is replaced.
 | Video | Text, font RAM, palettes, cursor, borders, bitmaps, tilemaps and 64 sprites. The output is 640 × 480 with the 400-line mode centered. |
 | Timing | 6.3 MHz model, 200 clocks per scanline, 525 or 450 lines, frame and line IRQs, interval timers and an emulated RTC |
 | Devices | PS/2 keyboard, SDHC over SPI, DMA fill and copy, arithmetic registers and deterministic random data |
-| Sound | Stereo SN76489 pair, mono routing and piezo output through CPAL |
+| Sound | Stereo SN76489 pair, mono routing, piezo and the VS1053b decoder (WAV and MP3 streams) through CPAL |
 
 This is a development emulator. It samples video at frame end, so mid-frame
 palette and layer changes cannot reproduce raster effects. DMA and SPI transfers
