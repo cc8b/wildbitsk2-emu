@@ -2,10 +2,12 @@
 //! ports, chapter 17 the mono/stereo switch and piezo speaker.
 //! https://github.com/pweingar/C256jrManual/blob/main/tex/f256jr_ref.pdf
 //! Only interactive sessions open the host device. A headless replay
-//! synthesizes samples only if the caller explicitly requests a WAV.
+//! renders the full mix only if the caller explicitly requests a WAV.
+//! The VS1053b always drains its buffers on guest time.
 #[cfg(any(feature = "midi", feature = "opl3"))]
 mod chips;
 mod midi;
+mod vs1053;
 mod wav;
 
 #[derive(Default)]
@@ -15,6 +17,7 @@ pub struct Audio {
     #[cfg(feature = "midi")]
     rendering: bool,
     recorder: Option<wav::Recorder>,
+    unheard: u64,
     #[cfg(feature = "sound")]
     device: Option<playback::Output>,
 }
@@ -37,29 +40,22 @@ impl Audio {
         Err("k2emu was built without the sound feature".into())
     }
 
-    /// Pace the interactive machine against the actual sound device. A
-    /// relative sleep after every video frame accumulates scheduling jitter
-    /// until the device runs out of samples, even on a fast computer.
-    pub fn pace(&self) {
-        #[cfg(feature = "sound")]
-        if let Some(device) = &self.device {
-            device.pace();
-        }
-    }
-
-    /// Speed up the interactive output clock without changing the CPU
-    /// instruction stream, the PSG oscillators or the recording clock.
-    pub fn set_playback_speed(&mut self, frames_per_update: u8) {
+    /// Clock all guest devices even while catching up after a window stall.
+    pub fn begin_refresh(&mut self, speed: u8, late: std::time::Duration) {
         #[cfg(feature = "sound")]
         if let Some(device) = &mut self.device {
-            device.set_speed(frames_per_update);
+            device.begin_refresh(speed, late);
         }
         #[cfg(not(feature = "sound"))]
-        let _ = frames_per_update;
+        let _ = (speed, late);
     }
 
     pub fn midi_read(&self, addr: u16) -> u8 {
         self.midi.read(addr)
+    }
+
+    pub fn decoder_read(&self, addr: u16) -> u8 {
+        self.mixer.decoder.read(addr)
     }
 
     pub fn write(&mut self, addr: u16, data: u8) {
@@ -71,6 +67,15 @@ impl Audio {
     }
 
     pub fn advance(&mut self, cycles: u32) {
+        self.mixer.decoder.advance(cycles);
+        if !self.has_output() {
+            // A guest polling FIFO space must progress even without a sink.
+            self.unheard += u64::from(cycles) * 48_000;
+            while self.unheard >= synth::CPU_HZ {
+                self.unheard -= synth::CPU_HZ;
+                self.mixer.decoder.sample(48_000);
+            }
+        }
         #[cfg(feature = "sound")]
         if let Some(output) = &mut self.device {
             output.advance(&mut self.mixer, cycles);
@@ -84,6 +89,14 @@ impl Audio {
                 self.mixer.chips.write_midi(_byte);
             }
         }
+    }
+
+    fn has_output(&self) -> bool {
+        #[cfg(feature = "sound")]
+        if self.device.is_some() {
+            return true;
+        }
+        self.recorder.is_some()
     }
 
     pub fn record(&mut self, path: &std::path::Path) -> std::io::Result<()> {
@@ -113,6 +126,8 @@ impl Audio {
 mod synth {
     #[cfg(any(feature = "midi", feature = "opl3"))]
     use super::chips;
+    use super::vs1053::Vs1053;
+
     // Two decibels of attenuation per step, with 15 reserved for mute.
     const LEVEL: [f32; 16] = [
         1.0, 0.794328, 0.630957, 0.501187, 0.398107, 0.316228, 0.251189, 0.199526, 0.158489,
@@ -230,6 +245,7 @@ mod synth {
         right: Chip,
         stereo: bool,
         buzzer: bool,
+        pub(super) decoder: Vs1053,
         #[cfg(any(feature = "midi", feature = "opl3"))]
         pub(super) chips: chips::Chips,
     }
@@ -247,6 +263,7 @@ mod synth {
                 0xd610 => self.right.write(data),
                 0xd6a0 => self.buzzer = data & 16 != 0,
                 0xd6a1 => self.stereo = data & 4 != 0,
+                0xd700..=0xd707 => self.decoder.write(addr, data),
                 _ => {}
             }
         }
@@ -265,7 +282,7 @@ mod synth {
 
     // Integer time units put CPU writes, PSG edges and host samples on
     // one timeline. Divide both clocks by their GCD to keep counters small.
-    const CPU_HZ: u64 = 6_300_000;
+    pub(super) const CPU_HZ: u64 = 6_300_000;
     const PSG_HZ: u64 = 3_579_500;
     const GCD: u64 = 500;
     const SAMPLE: u64 = CPU_HZ * (PSG_HZ / GCD);
@@ -315,6 +332,7 @@ mod synth {
         area: [f64; 2],
         dc: [f32; 2],
         filter: f32,
+        rate: u32,
     }
 
     impl Clock {
@@ -332,6 +350,7 @@ mod synth {
                 area: [0.0; 2],
                 dc: [0.0; 2],
                 filter: 1.0 - (-std::f32::consts::TAU * 12.0 / rate as f32).exp(),
+                rate,
             }
         }
 
@@ -377,13 +396,22 @@ mod synth {
                     self.chip_left = self.chip_tick;
                 }
                 if self.sample_left == 0 {
-                    let mut sample = [0.0; 2];
+                    // Each fast-forward output spans several guest samples.
+                    // Keep FIFO backpressure and pitch in step with the CPU.
+                    let speed = self.sample_period / SAMPLE;
+                    let mut sample = mixer.decoder.sample(self.rate);
+                    for _ in 1..speed {
+                        let pair = mixer.decoder.sample(self.rate);
+                        sample[0] += pair[0];
+                        sample[1] += pair[1];
+                    }
                     for (i, channel) in sample.iter_mut().enumerate() {
                         // AC coupling removes the steady offset of periodic
                         // noise and lets the one-bit buzzer settle to silence.
                         let value = (self.area[i] / self.sample_period as f64) as f32;
                         self.dc[i] += self.filter * (value - self.dc[i]);
-                        *channel = (value - self.dc[i]).clamp(-1.0, 1.0);
+                        *channel =
+                            (*channel / speed as f32 + (value - self.dc[i])).clamp(-1.0, 1.0);
                     }
                     emit(sample);
                     self.area = [0.0; 2];
@@ -533,6 +561,34 @@ mod synth {
         }
 
         #[test]
+        fn decoder_fast_forward_consumes_four_guest_samples_per_output() {
+            fn render(rate: u32, speed: u8) -> Vec<f32> {
+                let mut mixer = Mixer::default();
+                let mut clock = Clock::new(rate);
+                clock.set_speed(speed);
+                // A short 8 kHz mono buffer, followed by an underrun.
+                let header = b"RIFF\xff\xff\xff\xffWAVEfmt \x10\0\0\0\x01\0\x01\0\
+                    \x40\x1f\0\0\x40\x1f\0\0\x01\0\x08\0data\xff\xff\xff\xff";
+                for byte in header.iter().copied().chain(0..=255) {
+                    mixer.write(0xd707, byte);
+                }
+                mixer.decoder.advance(4000);
+                let mut output = Vec::new();
+                clock.advance(&mut mixer, 420_000, |p| output.push(p[0]));
+                output
+            }
+            for rate in [44100, 48000] {
+                let normal = render(rate, 1);
+                let fast = render(rate, 4);
+                assert!(normal.iter().any(|v| *v > 0.5));
+                assert_eq!(fast.len() * 4, normal.len());
+                for (chunk, sample) in normal.chunks_exact(4).zip(fast) {
+                    assert!((chunk.iter().sum::<f32>() * 0.25 - sample).abs() < 1e-6);
+                }
+            }
+        }
+
+        #[test]
         fn scanline_boundaries_preserve_incomplete_samples() {
             fn render(chunk: u32) -> Vec<[f32; 2]> {
                 let mut clock = Clock::new(48_000);
@@ -585,8 +641,7 @@ mod playback {
             }
         }
 
-        // Called only by the producer. The consumer can advance the read
-        // index while we sleep. A late wake shortens the next wait.
+        #[cfg(test)]
         fn queued(&self) -> usize {
             let write = self.write.load(Ordering::Relaxed);
             let read = self.read.load(Ordering::Acquire);
@@ -618,20 +673,11 @@ mod playback {
         }
     }
 
-    const fn reserve(rate: u32) -> usize {
-        (rate / 10) as usize
-    }
-
-    // Wait only for samples above the 100 ms reserve. Bound a single
-    // sleep so a disconnected device cannot block the window event loop.
-    fn frame_delay(queued: usize, rate: u32) -> Duration {
-        let extra = queued.saturating_sub(reserve(rate));
-        Duration::from_secs_f64((extra as f64 / f64::from(rate)).min(0.020))
-    }
+    const RESERVE: Duration = Duration::from_millis(100);
 
     pub(super) struct Output {
         _stream: Stream,
-        rate: u32,
+        expired: bool,
         queue: Arc<Queue>,
         clock: Clock,
     }
@@ -647,9 +693,9 @@ mod playback {
             if config.channels == 0 || rate == 0 {
                 return Err("invalid audio output configuration".into());
             }
-            let queue = Arc::new(Queue::new(reserve(rate) * 2));
-            // Prefill the same reserve used by the playback clock.
-            for _ in 0..reserve(rate) {
+            let reserve = (RESERVE.as_secs_f64() * f64::from(rate)).round() as usize;
+            let queue = Arc::new(Queue::new(reserve * 2));
+            for _ in 0..reserve {
                 queue.push([0.0; 2]);
             }
             let sink = queue.clone();
@@ -666,26 +712,25 @@ mod playback {
             stream.play().map_err(|e| e.to_string())?;
             Ok(Self {
                 _stream: stream,
-                rate,
+                expired: false,
                 queue,
                 clock: Clock::new(rate),
             })
         }
 
-        pub(super) fn set_speed(&mut self, speed: u8) {
+        pub(super) fn begin_refresh(&mut self, speed: u8, late: Duration) {
             self.clock.set_speed(speed);
-        }
-
-        pub(super) fn pace(&self) {
-            let delay = frame_delay(self.queue.queued(), self.rate);
-            if !delay.is_zero() {
-                std::thread::sleep(delay);
-            }
+            // Avoid queuing audio whose playback deadline already passed.
+            // Note commands, envelopes and effects still advance normally.
+            self.expired = late >= RESERVE;
         }
 
         pub(super) fn advance(&mut self, mixer: &mut Mixer, cycles: u32) {
-            self.clock
-                .advance(mixer, cycles, |pair| self.queue.push(pair));
+            self.clock.advance(mixer, cycles, |pair| {
+                if !self.expired {
+                    self.queue.push(pair);
+                }
+            });
         }
     }
 
@@ -715,26 +760,6 @@ mod playback {
             |e| eprintln!("k2emu audio output failed: {e}"),
             None,
         )
-    }
-
-    #[test]
-    fn late_wakes_do_not_drain_the_device() {
-        for rate in [44100u32, 48000] {
-            let mut queued = reserve(rate);
-            for frame in 0..1200 {
-                // Switch from 60 to 70 Hz. Model typical oversleep and
-                // a longer scheduling delay on every thirtieth refresh.
-                let hz = if frame < 600 { 60 } else { 70 };
-                let delay = frame_delay(queued, rate);
-                let consumed = (delay.as_secs_f64() * f64::from(rate)).round() as usize
-                    + if frame % 30 == 0 { 550 } else { 140 };
-                assert!(queued >= consumed);
-                queued = queued - consumed + (rate / hz) as usize;
-                assert!(queued < reserve(rate) * 2);
-            }
-            assert_eq!(frame_delay(0, rate), Duration::ZERO);
-            assert_eq!(frame_delay(rate as usize, rate), Duration::from_millis(20));
-        }
     }
 
     #[test]

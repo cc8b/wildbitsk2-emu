@@ -35,10 +35,15 @@ Use `--png FILE` alongside the stream to keep the final screen.
 
 With `--ram-frames START:LEN`, each record contains LEN bytes of physical
 SRAM beginning at START, sampled after one refresh. Both values are decimal.
-Use the same addresses as the DMA controller and PGZ loader. A range
-must fit in one of the four 512 KiB windows beginning at 0, 2097152,
-4194304 or 6291456. For a CPU address in bank zero, check the MMU mapping
-before choosing the physical address. The emulator
+Use the same addresses as the DMA controller and PGZ loader. On the default
+`--core2x`, a range can span any part of the 2 MiB of SRAM, from byte 0
+through 2097151 inclusive. For example, `--ram-frames 524287:2` reads the
+last byte of the first 512 KiB and the first byte of the next.
+
+With `--core1x` or `--cpu-2x`, a range must fit in one of four 512 KiB
+windows beginning at 0, 2097152, 4194304 or 6291456. The core flag can
+appear before or after `--ram-frames`. For a CPU address in bank zero,
+check the MMU mapping before choosing the physical address. The emulator
 reads memory directly, so observing a byte cannot acknowledge an interrupt
 or consume a key.
 

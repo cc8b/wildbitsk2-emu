@@ -8,7 +8,7 @@
 
 use crate::mouse::Mouse;
 use minifb::Key;
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 
 const CTRL: u16 = 0xd640;
 const OUT: u16 = 0xd641;
@@ -33,6 +33,8 @@ const RESEND: u8 = 0xfe;
 #[derive(Debug, Default)]
 pub struct Keyboard {
     pub mouse: Mouse,
+    held: BTreeSet<Key>,
+    matrix_pressed: u16,
     input: VecDeque<u8>,
     control: u8,
     output: u8,
@@ -147,7 +149,59 @@ impl Keyboard {
         }
     }
 
+    /// MAME r9's F256K2X samples all active-low rows on a VIA1 port A write.
+    /// Columns 0..7 feed VIA1 port B. Column 8 shares VIA0 PB7 with joystick 1.
+    pub fn scan_matrix(&mut self, rows: u8) {
+        use Key::*;
+        #[rustfmt::skip]
+        const MATRIX: [[Key; 8]; 8] = [
+            [Delete, Enter, Left, F7, F1, F3, F5, Up],
+            [Key3, W, A, Key4, Z, S, E, LeftShift],
+            [Key5, R, D, Key6, C, F, T, X],
+            [Key7, Y, G, Key8, B, H, U, V],
+            [Key9, I, J, Key0, M, K, O, N],
+            [Minus, P, L, CapsLock, Period, Semicolon, LeftBracket, Comma],
+            [Equal, RightBracket, Apostrophe, Home, RightShift, LeftAlt, Tab, Slash],
+            [Key1, Backspace, LeftCtrl, Key2, Space, LeftSuper, Q, Escape],
+        ];
+        self.matrix_pressed = 0;
+        for (row, keys) in MATRIX.iter().enumerate() {
+            if rows & (1 << row) != 0 {
+                continue;
+            }
+            for (column, key) in keys.iter().enumerate() {
+                if self.held.contains(key) {
+                    self.matrix_pressed |= 1 << column;
+                }
+            }
+        }
+        if rows & 1 == 0 && self.held.contains(&Down)
+            || rows & 0x40 == 0 && self.held.contains(&Right)
+        {
+            self.matrix_pressed |= 0x100;
+        }
+        if rows & 0x40 == 0 && self.held.contains(&RightAlt) {
+            self.matrix_pressed |= 0x20;
+        }
+        if rows & 0x80 == 0 && self.held.contains(&RightCtrl) {
+            self.matrix_pressed |= 4;
+        }
+    }
+
+    pub fn matrix_port_b(&self, addr: u16) -> u8 {
+        match addr {
+            0xdb00 => !self.matrix_pressed as u8,
+            0xdc00 => 0x7f | ((!self.matrix_pressed >> 1) as u8 & 0x80),
+            _ => unreachable!(),
+        }
+    }
+
     pub fn key(&mut self, key: Key, pressed: bool) {
+        if pressed {
+            self.held.insert(key);
+        } else {
+            self.held.remove(&key);
+        }
         if self.disabled {
             return;
         }

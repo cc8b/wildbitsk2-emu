@@ -1,7 +1,7 @@
 # Wildbits K2 emulator
 
-**k2emu** is a native Rust emulator for the Wildbits K2 in its F256-compatible
-MMU configuration. Use it to boot SuperBASIC, run a bare-metal PGZ program
+**k2emu** is a native Rust emulator for the Wildbits K2. It defaults to the
+65816 Core2x FPGA. Use it to boot SuperBASIC, run a bare-metal PGZ program
 or check a program's screen after an exact number of video frames. The windowed
 and headless runners use the same CPU, memory map and peripheral models.
 
@@ -29,14 +29,51 @@ active dots. This removes the 40 scanlines above and below the picture
 before rotation. The window, mouse, PNGs and RGB streams use the same
 view. The default remains 640 × 480 for full-height programs.
 
-Pass `--cpu-2x` for a 12.6 MHz CPU budget in either runner. It gives the
-CPU 400 clocks per line, preserving the video refresh, raster position,
-timer rates and sound pitch. The default remains 6.3 MHz. This option
-changes CPU timing only. The MMU, 64 sprite slots and peripheral coverage
-remain the same. Memory wait states and DMA contention are unmodeled.
+Use `--portrait-240` to preview a program designed for **240 × 320**
+graphics on native Core2x. Each bitmap row occupies 240 bytes. The emulator
+composes tiles, sprites and bitmaps in those coordinates, then repeats
+the first pixel and line of each pair twice and the second once. This
+centers a 360 × 480 picture in columns 140–499 of a 640 × 480 display.
 
-For interactive testing, add `--turbo-key RightBracket` to run four guest
-frames per display update while holding **]**. Audio speeds up with the game
+```sh
+target/release/k2emu demo.pgz --core2x --portrait-240
+```
+
+This experimental host option takes effect in pure 60 Hz graphics and
+adds no guest register. Text, text overlays and 70 Hz modes use their
+normal display. The flag requires native Core2x and is incompatible with
+`--compat`. Any requested crop or rotation applies after scaling.
+
+### Choose the FPGA
+
+Both the window and headless runner use **Core2x** by default. Select the
+core explicitly for a reproducible run. The same flags work with firmware
+and standalone PGZ files.
+
+```sh
+target/release/k2emu --core2x
+target/release/k2emu --core1x
+make run K2_OPTIONS=--core1x
+```
+
+| Option | CPU | Machine ID at `$D6A7` | PGZ, DMA and RAM snapshot addresses |
+| --- | --- | --- | --- |
+| `--core2x` (default) | 12.6 MHz | `$91` | Contiguous `$000000–$1FFFFF` |
+| `--core1x` | 6.3 MHz | `$11` | Four 512 KiB windows starting at banks `$00`, `$20`, `$40`, `$60` |
+| `--cpu-2x` | 12.6 MHz | `$11` | Same windows and devices as `--core1x` |
+
+For older scripts, `--cpu-2x` implies `--core1x`. Combining either legacy
+option with `--core2x` is an error. The CPU gets 400 clocks per scanline
+at 12.6 MHz and 200 at 6.3 MHz. Video, timers and audio keep their own rates.
+
+Core2x starts with the bank-zero MMU active. Set bit 3 of `$0000`
+(`SRAM_EN`) to address SRAM directly from the CPU. The I/O and flash
+overlays move independently using bits 4 and 5 of `$0001`. The
+[Core2x register guide](docs/core2x.md) covers these controls and the
+extra video, DMA and math features.
+
+For interactive testing, add `--turbo-key RightBracket` to run at four times
+normal speed while holding **]**. Audio speeds up with the game
 and returns to normal on release. Use any [replay key name](docs/keys.md).
 Only the interactive window reserves the selected key. Without this option
 all keys go to the guest. Headless replays always use normal timing.
@@ -104,9 +141,9 @@ target/release/k2emu --frames 150 --expect SuperBASIC --text --png build/ready.p
 - `make test` runs the board, CPU integration, device, loader and installer
   tests with synthetic inputs. It needs no firmware.
 - `make check` runs rustfmt, Clippy and the silent build's tests.
-- `make test-basic` boots the verified firmware, sends `PRINT 1234` through
-  the PS/2 keyboard and checks for a separate result line. Inspect
-  `build/boot.png` for the final screen.
+- `make test-basic` boots the verified firmware on both cores, checks the
+  hardware banner and sends `PRINT 1234` through the PS/2 keyboard.
+  Inspect `build/boot.png` and `build/boot-core1x.png` for the final screens.
 - `--frames N` runs headless with no window or audio device. `--expect`
   searches the text plane and returns a failing exit status if the string
   is absent. `--png` captures the composited video output. `--check-basic`
@@ -125,13 +162,16 @@ target/release/k2emu --frames 150 --expect SuperBASIC --text --png build/ready.p
 
 ### Live sound
 
-The audio device sets the pace while you play. The emulator keeps about
-100 ms of samples in reserve. When the window takes longer to draw, the
-next wait gets shorter so late frames do not gradually empty the queue.
-If the audio device cannot open, the display timer runs at 60 or 70 Hz.
+The interactive runner schedules 60 or 70 guest refreshes per second from
+a monotonic clock. If a window update takes too long, it runs the elapsed
+refreshes before presenting the latest picture. Timers, game code and
+audio all advance during catch-up, including when sound is disabled.
+The audio queue holds about 100 ms in reserve. After a longer stall,
+the synth continues from its current position and expired audio is skipped.
+Headless replay still executes the exact requested number of refreshes.
 
 `make build` enables the following synths when available. A plain Cargo
-build keeps the PSG and piezo path. Use Cargo features `midi` and `opl3`
+build keeps the PSG, piezo and VS1053b. Use Cargo features `midi` and `opl3`
 to select the optional backends explicitly.
 
 - MIDI OUT at $DDA1 feeds a local General MIDI instrument at the serial
@@ -144,6 +184,13 @@ to select the optional backends explicitly.
   vendored ymfm sources. For a separate checkout, set `YMFM_SRC` to
   the directory containing `ymfm_opl.cpp` and pass `--features opl3`
   to Cargo. Both register banks feed the same stereo mixer as the PSGs.
+
+### VS1053b streams
+
+Write a WAV or MP3 file, including its header, to `$D707`. Check the FIFO
+at `$D704–$D705` for space. The decoder runs on both cores and keeps
+consuming data during silent replays. See the [VS1053b notes](docs/vs1053.md)
+for the supported formats, registers and hardware assumptions.
 
 ### Record audio during a replay
 
@@ -170,16 +217,16 @@ are replaced.
 
 | Component | Current model |
 | --- | --- |
-| CPU and bus | [m65c816](https://crates.io/crates/m65c816) CPU core, four MMU tables, four 512 KiB SRAM windows, flash reads and paged I/O |
-| Video | Text, font RAM, palettes, cursor, borders, bitmaps, tilemaps and 64 sprites. The output is 640 × 480 with the 400-line mode centered. |
+| CPU and bus | [m65c816](https://crates.io/crates/m65c816), four MMU tables, 2 MiB of SRAM, flash reads, paged I/O and Core2x flat addressing |
+| Video | Text, fonts, palettes, cursor, borders, bitmaps, tilemaps and 64 sprites. Core2x adds memory text, flips, 128 sprites and line drawing. The output is 640 × 480 with the 400-line mode centered. |
 | Timing | 6.3 or 12.6 MHz, 200 or 400 clocks per scanline, 525 or 450 lines, frame and line IRQs, interval timers and an emulated RTC |
-| Devices | PS/2 keyboard and two-button mouse, SDHC over SPI, DMA fill and copy, arithmetic registers and deterministic random data |
-| Sound | Stereo SN76489 pair, mono routing, piezo, optional YMF262 and MIDI OUT monitor |
+| Devices | PS/2 keyboard and two-button mouse, SDHC over SPI, DMA fill and copy, arithmetic registers and deterministic random data. Core2x adds word DMA and floating-point math. |
+| Sound | Stereo SN76489 pair, mono routing, piezo, VS1053b WAV and MP3 playback, optional YMF262 and MIDI OUT monitor |
 
 This is a development emulator. It samples video at frame end, so mid-frame
 palette and layer changes cannot reproduce raster effects. DMA and SPI transfers
 complete synchronously. The real-time clock starts from a fixed date.
-Extended video modes, the integrated keyboard matrix, joystick,
+Memory wait states, DMA contention, the integrated keyboard matrix, joystick,
 SID, OPL timers, MIDI IN and SysEx are outside the current model. Timing-sensitive programs
 still need checks on hardware.
 

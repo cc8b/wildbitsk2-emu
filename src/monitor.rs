@@ -16,16 +16,20 @@ pub enum Rotation {
 pub struct Monitor {
     rotation: Rotation,
     top: usize,
+    portrait_240: bool,
+    showing_portrait: bool,
     landscape: Vec<u32>,
     portrait: Vec<u32>,
 }
 
 impl Monitor {
-    pub fn new(rotation: Rotation, crop_200: bool) -> Self {
+    pub fn new(rotation: Rotation, crop_200: bool, portrait_240: bool) -> Self {
         let top = if crop_200 { (HEIGHT - 400) / 2 } else { 0 };
         Self {
             rotation,
             top,
+            portrait_240,
+            showing_portrait: false,
             landscape: vec![0; WIDTH * HEIGHT],
             portrait: match rotation {
                 Rotation::None => Vec::new(),
@@ -47,7 +51,7 @@ impl Monitor {
     }
 
     /// Invert minifb's aspect-preserving stretch, the monitor turn and
-    /// finally the K2's 2x bitmap expansion. Bars never produce clicks.
+    /// finally the bitmap expansion. Bars never produce clicks.
     pub fn bitmap_point(
         &self,
         (width, height): (usize, usize),
@@ -72,10 +76,27 @@ impl Monitor {
         // Restore the output's original raster position before accounting
         // for the 70 Hz border. A cropped 60 Hz display is just a viewport.
         let y = y + self.top;
+        if self.showing_portrait {
+            return (140..500)
+                .contains(&x)
+                .then(|| (((x - 140) * 2 / 3) as i16, (y * 2 / 3) as i16));
+        }
         let margin = if hz70 { (HEIGHT - 400) / 2 } else { 0 };
         (margin..HEIGHT - margin)
             .contains(&y)
             .then(|| ((x / 2) as i16, ((y - margin) / 2) as i16))
+    }
+
+    // Replay coordinates are logical, unrotated viewport pixels. On a
+    // cropped 60 Hz raster restore the same top margin as bitmap_point.
+    pub fn replay_margin(&self, hz70: bool) -> i16 {
+        if self.showing_portrait {
+            (self.top * 2 / 3) as i16
+        } else if hz70 {
+            0
+        } else {
+            (self.top / 2) as i16
+        }
     }
 
     pub fn pixels(&self) -> &[u32] {
@@ -86,7 +107,19 @@ impl Monitor {
     }
 
     pub fn render(&mut self, board: &Board) {
-        video::render(&board.io, &board.ram, board.frames, &mut self.landscape);
+        self.showing_portrait =
+            self.portrait_240 && video::portrait_graphics(board.fpga, &board.io);
+        if self.showing_portrait {
+            video::graphics(board.fpga, &board.io, &board.ram, &mut self.landscape, true);
+        } else {
+            video::render(
+                board.fpga,
+                &board.io,
+                &board.ram,
+                board.frames,
+                &mut self.landscape,
+            );
+        }
         self.turn();
     }
 
@@ -128,8 +161,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn portrait_pointer_follows_repeated_dots_and_excludes_side_bars() {
+        let mut m = Monitor::new(Rotation::None, false, true);
+        m.showing_portrait = true;
+        let dot = |x, y| m.bitmap_point((640, 480), (x, y), false);
+        assert_eq!(dot(139., 0.), None);
+        assert_eq!(dot(140., 0.), Some((0, 0)));
+        assert_eq!(dot(141., 1.), Some((0, 0)));
+        assert_eq!(dot(142., 2.), Some((1, 1)));
+        assert_eq!(dot(499., 479.), Some((239, 319)));
+        assert_eq!(dot(500., 479.), None);
+    }
+
+    #[test]
     fn mouse_tracks_logical_pixels_through_scaling_bars_and_rotation() {
-        let m = Monitor::new(Rotation::None, false);
+        let m = Monitor::new(Rotation::None, false, false);
         // 160 px of horizontal pillarboxing and 80 px of 70 Hz border.
         let size = (1600, 960);
         for (x, y) in [(159., 300.), (160., 79.), (1440., 200.), (600., 880.)] {
@@ -151,16 +197,35 @@ mod tests {
             (Rotation::Right, (439., 0.), (40., 639.)),
             (Rotation::Left, (40., 639.), (439., 0.)),
         ] {
-            let m = Monitor::new(rotation, false);
+            let m = Monitor::new(rotation, false, false);
             assert_eq!(m.bitmap_point(m.dimensions(), start, true), Some((0, 0)));
             assert_eq!(m.bitmap_point(m.dimensions(), end, true), Some((319, 199)));
         }
     }
 
     #[test]
+    fn cropped_replays_reach_the_same_logical_rows_as_window_clicks() {
+        for crop in [false, true] {
+            let monitor = Monitor::new(Rotation::None, crop, false);
+            for hz70 in [false, true] {
+                let offset = monitor.replay_margin(hz70);
+                assert_eq!(offset, if crop && !hz70 { 20 } else { 0 });
+                if crop {
+                    for y in 0..200 {
+                        assert_eq!(
+                            monitor.bitmap_point((640, 400), (100., 2.0 * y as f32), hz70),
+                            Some((50, y + offset))
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn cropped_display_and_mouse_agree_for_every_dot_and_orientation() {
         for rotation in [Rotation::None, Rotation::Right, Rotation::Left] {
-            let mut monitor = Monitor::new(rotation, true);
+            let mut monitor = Monitor::new(rotation, true, false);
             for (i, pixel) in monitor.landscape.iter_mut().enumerate() {
                 *pixel = i as u32;
             }
@@ -184,7 +249,7 @@ mod tests {
                 }
             }
         }
-        let m = Monitor::new(Rotation::None, true);
+        let m = Monitor::new(Rotation::None, true, false);
         assert_eq!(
             m.bitmap_point((1280, 800), (1279., 799.), true),
             Some((319, 199))
@@ -197,7 +262,7 @@ mod tests {
     #[test]
     fn every_dot_keeps_its_value_in_all_three_orientations() {
         for rotation in [Rotation::None, Rotation::Right, Rotation::Left] {
-            let mut monitor = Monitor::new(rotation, false);
+            let mut monitor = Monitor::new(rotation, false, false);
             for (i, pixel) in monitor.landscape.iter_mut().enumerate() {
                 *pixel = (i + 1) as u32;
             }

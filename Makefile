@@ -26,14 +26,15 @@ firmware:
 	$(PYTHON) -B firmware.py
 
 run: build firmware
-	$(K2EMU)
+	$(K2EMU) $(K2_OPTIONS)
 
 test:
 	$(PYTHON) -B test_firmware.py
 	$(CARGO) test --release --locked $(SYNTHS)
 
 test-basic: build firmware
-	$(K2EMU) --check-basic --png build/boot.png
+	$(K2EMU) --check-basic --expect /2x --png build/boot.png
+	$(K2EMU) --core1x --check-basic --expect /1x --png build/boot-core1x.png
 
 check:
 	$(CARGO) fmt --check

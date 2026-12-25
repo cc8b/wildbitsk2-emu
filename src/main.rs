@@ -2,16 +2,19 @@
 //! PGZ program control of bank zero without an installed OS.
 mod audio;
 mod board;
+mod drawline;
+mod floating;
 mod keyboard;
 mod monitor;
 mod mouse;
+mod pacing;
 mod pgz;
 mod replay;
 mod sd;
 mod time;
 mod video;
 
-use board::Board;
+use board::{Board, Compatibility, Fpga};
 use m65c816::Cpu;
 use minifb::{Key, KeyRepeat, MouseButton, MouseMode, ScaleMode, Window, WindowOptions};
 use monitor::{Monitor, Rotation};
@@ -22,16 +25,20 @@ use std::{
     process::ExitCode,
 };
 
-const HELP: &str = "k2emu [PROGRAM.pgz] [--cpu-2x] [--flash FILE] [--font FILE] [--sd IMAGE [--sd-out NEW]]
-       [--turbo-key KEY] [--frames N] [--keys FILE] [--mouse FILE] [--text] [--png FILE] [--crop-200] [--rotate right|left]
+const HELP: &str = "k2emu [PROGRAM.pgz] [--core2x | --core1x [--cpu-2x] | --compat mame|foenijs] [--flash FILE] [--font FILE] [--sd IMAGE [--sd-out NEW]]
+       [--turbo-key KEY] [--frames N] [--keys FILE] [--mouse FILE] [--text] [--png FILE] [--crop-200] [--portrait-240] [--rotate right|left]
        [--expect TEXT] [--check-basic] [--rgb-frames | --ram-frames START:LEN] [--wav FILE]
 
 Boot the Wildbits K2 MMU firmware, or cold-load a standalone PGZ.
 --flash FILE    Boot a local 512 KiB MMU flash image
 --font FILE     Use a local 2 KiB 8x8 text font
---cpu-2x        Model a 12.6 MHz CPU with unchanged video, timer and audio clocks
+--core2x        Core2x FPGA (default), 12.6 MHz, extended MMU and flat 2 MiB SRAM
+--core1x        Legacy FPGA, 6.3 MHz, four separate 512 KiB SRAM windows
+--cpu-2x        Run the legacy FPGA with a 12.6 MHz CPU (implies --core1x)
+--compat mame   MAME f256k2x r9 MMU and identification registers (Core2x)
+--compat foenijs Foenijs F256K2 MMU and identification registers (legacy)
 --frames N      Run headless and stop after N screen refreshes
---turbo-key KEY Hold this key in the window to run four guest frames per display update
+--turbo-key KEY Hold this key in the window to run at four times normal speed
 --keys FILE     Before each frame, replay PS/2 events (e.g. 0 Left down)
 --mouse FILE    With --frames, replay PS/2 mouse samples (FRAME X Y BUTTONS)
 --text          Print the final text plane
@@ -40,6 +47,7 @@ Boot the Wildbits K2 MMU firmware, or cold-load a standalone PGZ.
 --rgb-frames    With --frames, stream every frame as RGB24 to stdout
 --ram-frames START:LEN   Stream a physical RAM range per refresh (decimal bytes)
 --crop-200      Show the center 640 by 400 dots for a 320 by 200 program
+--portrait-240  Preview 240 by 320 graphics on native Core2x at 60 Hz
 --rotate DIR    Turn the display and image outputs 90 degrees right or left
 --expect TEXT   Check a substring of the text plane
 --check-basic   Boot, type PRINT 1234 via PS/2 and check the output
@@ -58,6 +66,8 @@ struct Options {
     mouse: Option<PathBuf>,
     frames: Option<u64>,
     cpu_2x: bool,
+    fpga: Fpga,
+    compatibility: Compatibility,
     keys: Option<PathBuf>,
     png: Option<PathBuf>,
     wav: Option<PathBuf>,
@@ -65,6 +75,7 @@ struct Options {
     ram_frames: Option<std::ops::Range<usize>>,
     rotation: Rotation,
     crop_200: bool,
+    portrait_240: bool,
     expect: Option<String>,
     text: bool,
     check_basic: bool,
@@ -74,11 +85,35 @@ struct Options {
 fn options() -> Result<Options, String> {
     let mut args = env::args().skip(1);
     let mut opt = Options::default();
+    let mut selected = None;
+    let mut ram_request = None;
     while let Some(arg) = args.next() {
         let mut next = || args.next().ok_or_else(|| format!("{arg} requires a value"));
         match arg.as_str() {
             "--crop-200" => opt.crop_200 = true,
-            "--cpu-2x" => opt.cpu_2x = true,
+            "--portrait-240" => opt.portrait_240 = true,
+            "--compat" => {
+                if opt.compatibility != Compatibility::Native {
+                    return Err("select --compat only once".into());
+                }
+                opt.compatibility = match next()?.as_str() {
+                    "mame" => Compatibility::MameR9,
+                    "foenijs" => Compatibility::Foenijs,
+                    _ => return Err("--compat expects mame or foenijs".into()),
+                };
+            }
+            "--core1x" | "--core2x" | "--cpu-2x" => {
+                // Existing --cpu-2x callers expect the original memory map.
+                let fpga = if arg == "--core2x" {
+                    Fpga::Core2x
+                } else {
+                    Fpga::Core1x
+                };
+                if selected.replace(fpga).is_some_and(|old| old != fpga) {
+                    return Err("--core2x cannot be combined with --core1x or --cpu-2x".into());
+                }
+                opt.cpu_2x |= arg == "--cpu-2x";
+            }
             "--flash" => opt.flash = Some(next()?.into()),
             "--font" => opt.font = Some(next()?.into()),
             "--sd" => opt.sd = Some(next()?.into()),
@@ -96,10 +131,7 @@ fn options() -> Result<Options, String> {
                 if len == 0 {
                     return Err(invalid.into());
                 }
-                opt.ram_frames = Some(
-                    Board::ram_range(start, len)
-                        .ok_or("--ram-frames range exceeds physical RAM window")?,
-                );
+                ram_request = Some((start, len));
             }
             "--rotate" => {
                 opt.rotation = match next()?.as_str() {
@@ -120,7 +152,24 @@ fn options() -> Result<Options, String> {
             _ => return Err(format!("unexpected argument {arg}")),
         }
     }
-    if opt.ram_frames.is_some() {
+    if selected.is_some() && opt.compatibility != Compatibility::Native {
+        return Err("--compat selects the core and cannot be combined with --core1x, --core2x or --cpu-2x".into());
+    }
+    opt.fpga = match opt.compatibility {
+        Compatibility::Native => selected.unwrap_or_default(),
+        Compatibility::MameR9 => Fpga::Core2x,
+        Compatibility::Foenijs => Fpga::Core1x,
+    };
+    if opt.portrait_240 && (opt.fpga != Fpga::Core2x || opt.compatibility != Compatibility::Native)
+    {
+        return Err("--portrait-240 requires native Core2x".into());
+    }
+    if let Some((start, len)) = ram_request {
+        opt.ram_frames = Some(
+            opt.fpga
+                .image_range(start, len)
+                .ok_or("--ram-frames range exceeds physical RAM window")?,
+        );
         if opt.frames.is_none() {
             return Err("--ram-frames requires --frames N".into());
         }
@@ -241,7 +290,8 @@ fn boot(opt: &Options) -> Result<(Board, Cpu), String> {
         };
         (load(&flash_path, 524288)?, load(&font_path, 2048)?)
     };
-    let mut board = Board::new(flash, &font)?;
+    let mut board = Board::new(opt.fpga, flash, &font)?;
+    board.compatibility = opt.compatibility;
     if opt.cpu_2x {
         board.double_cpu_at_boot();
     }
@@ -261,25 +311,7 @@ fn boot(opt: &Options) -> Result<(Board, Cpu), String> {
 }
 
 fn screen(board: &Board) -> String {
-    let mode = board.io[0x1001];
-    let columns = if mode & 2 != 0 { 40 } else { 80 };
-    let rows = (if mode & 1 != 0 { 50 } else { 60 }) >> ((mode >> 2) & 1);
-    let mut text = String::new();
-    for row in board.io[0x4000..0x4000 + columns * rows].chunks_exact(columns) {
-        let line: String = row
-            .iter()
-            .map(|&c| {
-                if (32..127).contains(&c) {
-                    c as char
-                } else {
-                    ' '
-                }
-            })
-            .collect();
-        text.push_str(line.trim_end());
-        text.push('\n');
-    }
-    text.trim_end().to_string()
+    video::text_plane(board.fpga, &board.io, &board.ram)
 }
 
 fn screenshot(path: &Path, (width, height): (usize, usize), rgb: &[u8]) -> Result<(), String> {
@@ -358,7 +390,10 @@ fn play(
 ) -> Result<(), String> {
     let (width, height) = monitor.dimensions();
     let mut window = Window::new(
-        "Wildbits K2  |  65816 MMU",
+        match board.fpga {
+            Fpga::Core2x => "Wildbits K2  |  65816 Core2x",
+            Fpga::Core1x => "Wildbits K2  |  65816 Core1x",
+        },
         width,
         height,
         WindowOptions {
@@ -368,26 +403,18 @@ fn play(
         },
     )
     .map_err(|e| e.to_string())?;
-    let audio_clock = match board.audio.start() {
-        Ok(()) => {
-            window.set_target_fps(0);
-            true
-        }
-        Err(error) => {
-            eprintln!("Playing without sound ({error})");
-            false
-        }
-    };
-    let mut rate = 0;
+    window.set_target_fps(0);
+    if let Err(error) = board.audio.start() {
+        eprintln!("Playing without sound ({error})");
+    }
+    let epoch = std::time::Instant::now();
+    let mut clock = pacing::Pacer::default();
     let mut cursor_hidden = false;
     while window.is_open() {
-        let hz = if board.io[0x1001] & 1 != 0 { 70 } else { 60 };
-        if audio_clock {
-            board.audio.pace();
-        } else if rate != hz {
-            window.set_target_fps(hz);
-            rate = hz;
+        if let Some(wait) = clock.deadline().checked_sub(epoch.elapsed()) {
+            std::thread::sleep(wait);
         }
+        let high_rate = board.io[0x1001] & 1 != 0;
         let speed = if turbo_key.is_some_and(|key| window.is_key_down(key)) {
             4
         } else {
@@ -407,7 +434,7 @@ fn play(
         let point = if mouse.enabled() && accepts_mouse(&mut window) {
             window
                 .get_unscaled_mouse_pos(MouseMode::Discard)
-                .and_then(|p| monitor.bitmap_point(window.get_size(), p, hz == 70))
+                .and_then(|p| monitor.bitmap_point(window.get_size(), p, high_rate))
         } else {
             None
         };
@@ -423,9 +450,14 @@ fn play(
             cursor_hidden = point.is_some();
             window.set_cursor_visibility(!cursor_hidden);
         }
-        board.audio.set_playback_speed(speed);
-        for _ in 0..speed {
-            board.frame(cpu);
+        // Run every overdue refresh, including timers, keyboard and audio.
+        // Take one time sample so the batch is finite even under load.
+        let now = epoch.elapsed();
+        while let Some(late) = clock.take_due(now, board.io[0x1001] & 1 != 0) {
+            board.audio.begin_refresh(speed, late);
+            for _ in 0..speed {
+                board.frame(cpu);
+            }
         }
         monitor.render(board);
         if let Err(e) = window.update_with_buffer(monitor.pixels(), width, height) {
@@ -456,7 +488,7 @@ fn run() -> Result<(), String> {
         .transpose()?
         .unwrap_or_default();
     let (mut board, mut cpu) = boot(&opt)?;
-    let mut monitor = Monitor::new(opt.rotation, opt.crop_200);
+    let mut monitor = Monitor::new(opt.rotation, opt.crop_200, opt.portrait_240);
     let mut rgb = Vec::new();
     if opt.check_basic {
         check_basic(&mut board, &mut cpu)?;
@@ -472,7 +504,8 @@ fn run() -> Result<(), String> {
         let mut stream = binary.then(|| io::stdout().lock());
         for frame in 0..opt.frames.unwrap_or(0) {
             replay.inject(frame, &mut board.keyboard);
-            pointer.inject(frame, &mut board.keyboard.mouse);
+            let margin = monitor.replay_margin(board.io[0x1001] & 1 != 0);
+            pointer.inject(frame, &mut board.keyboard.mouse, margin);
             board.frame(&mut cpu);
             board
                 .audio

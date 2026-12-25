@@ -98,6 +98,38 @@ fn turning_the_monitor_moves_the_top_left_dot_but_preserves_guest_text_and_time(
 }
 
 #[test]
+fn portrait_is_opt_in_and_only_changes_graphics() {
+    let dir = WorkDir::new();
+    let code = [
+        0xa9, 4, 0x8d, 0, 0xd0, // pure graphics
+        0xa9, 23, 0x8d, 0x0d, 0xd0, // blue background
+        0xdb,
+    ];
+    fs::write(dir.0.join("graphics.pgz"), pgz(3, &code)).unwrap();
+    fs::write(dir.0.join("text.pgz"), program(3)).unwrap();
+    let frame = |name, flags: &[&str]| {
+        let mut args = vec![name, "--frames", "1", "--rgb-frames"];
+        args.extend_from_slice(flags);
+        let out = dir.run(&args);
+        assert!(out.status.success(), "{:?}", out.stderr);
+        assert_eq!(out.stdout.len(), 640 * 480 * 3);
+        out.stdout
+    };
+    let normal = frame("graphics.pgz", &[]);
+    assert!(normal.chunks_exact(3).all(|p| p == [0, 0, 23]));
+    let portrait = frame("graphics.pgz", &["--core2x", "--portrait-240"]);
+    for row in portrait.chunks_exact(640 * 3) {
+        assert!(row[..140 * 3].iter().all(|&b| b == 0));
+        assert_eq!(&row[140 * 3..500 * 3], &normal[..360 * 3]);
+        assert!(row[500 * 3..].iter().all(|&b| b == 0));
+    }
+    assert_eq!(
+        frame("text.pgz", &[]),
+        frame("text.pgz", &["--portrait-240"])
+    );
+}
+
+#[test]
 fn crop_200_outputs_the_center_rows_without_changing_the_default_raster() {
     let dir = WorkDir::new();
     fs::write(dir.0.join("demo.pgz"), program(3)).unwrap();
@@ -132,7 +164,7 @@ fn check_screen(rotation: &[&str], width: usize, height: usize, x: usize, y: usi
     assert!(output.status.success(), "{output:?}");
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(
-        text.lines().next().unwrap().contains("105000 cycles"),
+        text.lines().next().unwrap().contains("210000 cycles"),
         "{text}"
     );
     assert_eq!(text.lines().skip(1).collect::<Vec<_>>(), ["K2", " OK"]);
@@ -169,7 +201,7 @@ fn check_screen(rotation: &[&str], width: usize, height: usize, x: usize, y: usi
     let stream = dir.run(&args);
     let status = String::from_utf8(stream.stderr).unwrap();
     assert!(stream.status.success(), "{status}");
-    assert!(status.contains("105000 cycles"));
+    assert!(status.contains("210000 cycles"));
     assert!(stream.stdout == rgb, "RGB stream differs from PNG");
 }
 
@@ -263,6 +295,19 @@ fn broken_programs_report_loader_errors_before_creating_a_screenshot() {
 #[test]
 fn option_errors_are_reported_before_boot() {
     let dir = WorkDir::new();
+    for legacy in ["--core1x", "--cpu-2x"] {
+        dir.reject(&[legacy, "--core2x"], "cannot be combined");
+        dir.reject(&["--core2x", legacy], "cannot be combined");
+    }
+    for legacy in ["--core1x", "--cpu-2x"] {
+        dir.reject(&[legacy, "--portrait-240"], "requires native Core2x");
+    }
+    for profile in ["mame", "foenijs"] {
+        dir.reject(
+            &["--portrait-240", "--compat", profile],
+            "requires native Core2x",
+        );
+    }
     dir.reject(&["--frames", "-1"], "invalid frame count");
     dir.reject(&["--frames", "1", "--png"], "--png requires a value");
     dir.reject(&["--rotate"], "--rotate requires a value");
@@ -360,30 +405,29 @@ fn sd_image_must_exist_and_contain_complete_sectors() {
 #[test]
 fn wav_preserves_pulses_shorter_than_a_scanline() {
     let dir = WorkDir::new();
-    // Both edges occur during the first 200 clocks. A mixer that only
-    // sees the final register values would emit a completely silent file.
-    for (port, on, off, sign) in [(0xa0, 0x10, 0x00, 1), (0x08, 0xf0, 0xff, -1)] {
-        let mut code = vec![0xa9, on, 0x8d, port, 0xd6]; // piezo or both noise volumes
-        code.extend([0xea; 30]); // 60 clocks
-        code.extend([0xa9, off, 0x8d, port, 0xd6, 0xdb]);
-        let mut image = vec![b'Z', 0, 0x20, 0, code.len() as u8, 0, 0];
-        image.extend(code);
-        image.extend([0, 0x20, 0, 0, 0, 0]);
-        fs::write(dir.0.join("pulse.pgz"), image).unwrap();
-        let result = dir.run(&["pulse.pgz", "--frames", "1", "--wav", "pulse.wav"]);
-        assert!(result.status.success(), "{result:?}");
-        let wav = fs::read(dir.0.join("pulse.wav")).unwrap();
-        assert_eq!(wav.len(), 44 + 800 * 4);
-        let sample = |at| i16::from_le_bytes([wav[at], wav[at + 1]]);
-        // First sample spans 131.25 guest clocks. Both edges must fit
-        // within it, leaving only a small AC-coupling tail afterwards.
-        let first = sign * sample(44);
-        assert!(
-            (1800..3100).contains(&first),
-            "port {port:x}, first {first}"
-        );
-        assert_eq!(sample(44), sample(46));
-        assert!(sample(48).abs() < 10);
+    // Between writes, STA and LDA take 6 CPU clocks and each NOP takes 2.
+    // Keep the pulse at 66 peripheral clocks in both FPGA modes.
+    for (core, nops) in [("--core1x", 30), ("--core2x", 63)] {
+        for (port, on, off, sign) in [(0xa0, 0x10, 0x00, 1), (0x08, 0xf0, 0xff, -1)] {
+            let mut code = vec![0xa9, on, 0x8d, port, 0xd6]; // piezo or both noise volumes
+            code.extend(std::iter::repeat_n(0xea, nops));
+            code.extend([0xa9, off, 0x8d, port, 0xd6, 0xdb]);
+            fs::write(dir.0.join("pulse.pgz"), pgz(3, &code)).unwrap();
+            let result = dir.run(&["pulse.pgz", core, "--frames", "1", "--wav", "pulse.wav"]);
+            assert!(result.status.success(), "{result:?}");
+            let wav = fs::read(dir.0.join("pulse.wav")).unwrap();
+            assert_eq!(wav.len(), 44 + 800 * 4);
+            let sample = |at| i16::from_le_bytes([wav[at], wav[at + 1]]);
+            // First sample spans 131.25 peripheral clocks. Both edges must fit
+            // within it, leaving only a small AC-coupling tail afterwards.
+            let first = sign * sample(44);
+            assert!(
+                (1800..3100).contains(&first),
+                "{core}, port {port:x}, first {first}"
+            );
+            assert_eq!(sample(44), sample(46));
+            assert!(sample(48).abs() < 10);
+        }
     }
 }
 
@@ -449,6 +493,67 @@ fn wav_records_psg_samples_at_the_guest_rate_without_a_device() {
     let short = fs::read(dir.0.join("tone.wav")).unwrap();
     assert_eq!(short.len(), 44 + 2 * 800 * 4);
     assert_eq!(&short[44..], &wav[44..short.len()]);
+}
+
+// Mono unsigned 8-bit PCM at 8 kHz, open-ended data chunk.
+const STREAM_HEADER: &[u8; 44] = b"RIFF\xff\xff\xff\xffWAVEfmt \x10\0\0\0\x01\0\x01\0\
+    \x40\x1f\0\0\x40\x1f\0\0\x01\0\x08\0data\xff\xff\xff\xff";
+
+#[test]
+fn wav_records_a_guest_stream_through_the_vs1053_ports() {
+    let dir = WorkDir::new();
+    let mut code = vec![
+        0xa2, 0, // LDX #0
+        0xbd, 0x0c, 0x20, // LDA $200C,X
+        0x8d, 0x07, 0xd7, // STA $D707
+        0xe8, 0xd0, 0xf7, 0xdb, // INX, BNE, STP
+    ];
+    code.extend(STREAM_HEADER);
+    code.extend((0..212).map(|i| if i % 8 < 4 { 0x40 } else { 0xc0 }));
+    fs::write(dir.0.join("stream.pgz"), pgz(3, &code)).unwrap();
+    let output = dir.run(&["stream.pgz", "--frames", "6", "--wav", "out.wav"]);
+    assert!(output.status.success(), "{output:?}");
+    let wav = fs::read(dir.0.join("out.wav")).unwrap();
+    let left: Vec<i16> = wav[44..]
+        .chunks_exact(4)
+        .map(|p| i16::from_le_bytes([p[0], p[1]]))
+        .collect();
+    let rising = left.windows(2).filter(|w| w[0] < 0 && w[1] >= 0).count();
+    assert!((25..=27).contains(&rising), "{rising} cycles in 26.5 ms");
+    assert!(
+        left[4000..].iter().all(|v| v.abs() < 8),
+        "silent at the end"
+    );
+}
+
+#[test]
+fn decoder_fifo_backpressure_is_the_same_with_and_without_recording() {
+    let dir = WorkDir::new();
+    // First send the header, then poll FULL before each byte. Count every
+    // 256 accepted bytes at $0300. This stream exceeds all three buffers.
+    let mut code = vec![
+        0xa2, 0, // LDX #0
+        0xbd, 0x20, 0x20, 0x8d, 0x07, 0xd7, // LDA $2020,X / STA $D707
+        0xe8, 0xe0, 44, 0xd0, 0xf5, // INX / CPX #44 / BNE
+        0xa0, 0x80, // LDY #128
+        0x2c, 0x05, 0xd7, 0x70, 0xfb, // BIT $D705 / BVS
+        0x8c, 0x07, 0xd7, 0xe8, 0xd0, 0xf5, // STY $D707 / INX / BNE
+        0xee, 0x00, 0x03, 0x80, 0xf0, // INC $0300 / BRA
+    ];
+    code.resize(32, 0);
+    code.extend(STREAM_HEADER);
+    fs::write(dir.0.join("fifo.pgz"), pgz(3, &code)).unwrap();
+    for core in ["--core1x", "--core2x"] {
+        let mut args = vec![core, "fifo.pgz", "--frames", "60", "--ram-frames", "768:1"];
+        let silent = dir.run(&args);
+        args.extend(["--wav", "fifo.wav"]);
+        let recorded = dir.run(&args);
+        assert!(silent.status.success() && recorded.status.success());
+        assert_eq!(silent.stdout, recorded.stdout);
+        // About 8,000 played samples plus 6 KiB queued after one second.
+        assert_eq!(silent.stdout.len(), 60);
+        assert_eq!(silent.stdout[59], 55, "{core}");
+    }
 }
 
 #[test]
@@ -529,7 +634,7 @@ fn ram_stream_tracks_the_guest_across_refreshes_with_audio() {
         fs::metadata(dir.0.join("keys.wav")).unwrap().len(),
         44 + 4 * 800 * 4
     );
-    let empty = dir.run(&["keys.pgz", "--frames", "0", "--ram-frames", "6815743:1"]);
+    let empty = dir.run(&["keys.pgz", "--frames", "0", "--ram-frames", "2097151:1"]);
     assert!(empty.status.success() && empty.stdout.is_empty());
 }
 
@@ -556,7 +661,7 @@ fn ram_stream_rejects_invalid_ranges_and_mixed_output() {
             "--frames",
             "0",
             "--ram-frames",
-            "524287:2",
+            "2097151:2",
             "--wav",
             "bad.wav",
         ],
@@ -566,7 +671,7 @@ fn ram_stream_rejects_invalid_ranges_and_mixed_output() {
 }
 
 #[test]
-fn ram_stream_uses_physical_sram_windows() {
+fn core1x_ram_stream_uses_physical_sram_windows() {
     let dir = WorkDir::new();
     let mut pgz = program(3);
     let entry = pgz.split_off(pgz.len() - 6);
@@ -575,6 +680,8 @@ fn ram_stream_uses_physical_sram_windows() {
     }
     pgz.extend(entry);
     fs::write(dir.0.join("banks.pgz"), pgz).unwrap();
+    // Sparse records must not silently alias flat RAM on the default core.
+    dir.reject(&["banks.pgz", "--frames", "1"], "valid with --core1x");
     for bank in [0u8, 0x20, 0x40, 0x60] {
         let start = (usize::from(bank) << 16) + 0x300;
         let stream = dir.run(&[
@@ -583,18 +690,27 @@ fn ram_stream_uses_physical_sram_windows() {
             "1",
             "--ram-frames",
             &format!("{start}:2"),
+            "--core1x",
         ]);
         assert!(stream.status.success(), "{stream:?}");
         assert_eq!(stream.stdout, [bank, 0xff]);
     }
     for hole in [
+        "524287:2",
         "524288:1",
         "15728640:1",
         &format!("1:{}", usize::MAX),
         &format!("{}:1", usize::MAX),
     ] {
         dir.reject(
-            &["banks.pgz", "--frames", "1", "--ram-frames", hole],
+            &[
+                "--core1x",
+                "banks.pgz",
+                "--frames",
+                "1",
+                "--ram-frames",
+                hole,
+            ],
             "exceeds physical RAM window",
         );
     }
@@ -624,18 +740,42 @@ fn turbo_key_is_validated_and_never_changes_headless_timing() {
 }
 
 #[test]
-fn doubled_cpu_preserves_video_and_sound_duration() {
+fn fpga_selection_sets_the_machine_id_and_cpu_budget_but_preserves_sound_duration() {
     let dir = WorkDir::new();
-    fs::write(dir.0.join("boot.pgz"), program(3)).unwrap();
-    let result = dir.run(&[
-        "boot.pgz", "--cpu-2x", "--frames", "2", "--wav", "two.wav", "--expect", "K2",
-    ]);
-    assert!(result.status.success(), "{result:?}");
-    assert!(String::from_utf8_lossy(&result.stdout).contains("420000 cycles"));
-    assert_eq!(
-        fs::metadata(dir.0.join("two.wav")).unwrap().len(),
-        44 + 1600 * 4
-    );
+    // Run the same guest on each core. Read the machine ID the way BASIC
+    // does, then stop so that there is no instruction overshoot.
+    let code = [0xad, 0xa7, 0xd6, 0x85, 0x30, 0xdb];
+    fs::write(dir.0.join("id.pgz"), pgz(3, &code)).unwrap();
+    for (flags, id, cycles) in [
+        (&[][..], 0x91, 420000),
+        (&["--core2x"], 0x91, 420000),
+        (&["--core1x"], 0x11, 210000),
+        (&["--cpu-2x"], 0x11, 420000),
+        (&["--core1x", "--cpu-2x"], 0x11, 420000),
+    ] {
+        let mut args = vec![
+            "id.pgz",
+            "--frames",
+            "2",
+            "--ram-frames",
+            "48:1",
+            "--wav",
+            "two.wav",
+        ];
+        args.extend_from_slice(flags);
+        let result = dir.run(&args);
+        let summary = String::from_utf8(result.stderr).unwrap();
+        assert!(result.status.success(), "{flags:?}: {summary}");
+        assert_eq!(result.stdout, [id, id], "{flags:?}");
+        assert!(
+            summary.contains(&format!("2 frames, {cycles} cycles,")),
+            "{flags:?}: {summary}"
+        );
+        assert_eq!(
+            fs::metadata(dir.0.join("two.wav")).unwrap().len(),
+            44 + 1600 * 4
+        );
+    }
 }
 
 #[test]
@@ -768,4 +908,201 @@ fn sd_out_never_overwrites_an_existing_path_or_shares_an_output() {
         dir.reject(&[&args[..], &["link.img"]].concat(), "requires a new file");
         assert!(!dir.0.join("missing").exists());
     }
+}
+
+fn add_segment(image: &mut Vec<u8>, address: u32, bytes: &[u8]) {
+    let entry = image.split_off(image.len() - 6);
+    image.extend(&address.to_le_bytes()[..3]);
+    image.extend(&(bytes.len() as u32).to_le_bytes()[..3]);
+    image.extend(bytes);
+    image.extend(entry);
+}
+
+fn write8(code: &mut Vec<u8>, address: u16, value: u8) {
+    code.extend([0xa9, value, 0x8d]);
+    code.extend(address.to_le_bytes());
+}
+
+#[test]
+fn fpga_features_follow_the_selected_core_even_at_the_same_cpu_speed() {
+    let dir = WorkDir::new();
+    let mut code = Vec::new();
+    // Put the results in one snapshot at $0300. The 1x core treats the
+    // word flag as reserved, sees one sprite bank and has no line engine.
+    for (address, value) in [
+        (0xdf01, 0xaa),
+        (0xdf02, 0x34),
+        (0xdf03, 0x12),
+        (0xdf09, 3),
+        (0xdf0c, 2),
+        (0xdf00, 0xc5),
+        (0xd101, 2),
+        (0xd102, 3),
+        (0xd00a, 1),
+        (0xd181, 0x55),
+        (0xd180, 3),
+        (0xd00a, 0),
+        (0xd900, 7),
+        (1, 0x40),
+        (0xd900, 9),
+        (1, 0),
+        // Select the floating-point unit's constant 1.0 output.
+        (0xde81, 3),
+        // Set SRAM_EN and try to select the other sprite bank again.
+        (0, 8),
+        (1, 0x40),
+    ] {
+        write8(&mut code, address, value);
+    }
+    for (i, address) in [0u16, 1, 0xde8b, 0xd307].into_iter().enumerate() {
+        code.push(0xad); // LDA absolute
+        code.extend(address.to_le_bytes());
+        code.extend([0x8d, 3 + i as u8, 3]); // STA $0303+i
+    }
+    write8(&mut code, 1, 0);
+    code.extend([0xad, 0x00, 0xd9, 0x8d, 7, 3, 0xdb]);
+    fs::write(dir.0.join("features.pgz"), pgz(3, &code)).unwrap();
+    let snapshot = |flags: &[&str]| {
+        let mut args = vec!["features.pgz", "--frames", "1", "--ram-frames", "768:8"];
+        args.extend_from_slice(flags);
+        let result = dir.run(&args);
+        assert!(result.status.success(), "{flags:?}: {result:?}");
+        result.stdout
+    };
+    let enhanced = [0x34, 0x12, 0x55, 8, 0x40, 0x3f, 0x0a, 7];
+    let legacy = [0xaa, 0xaa, 0, 0, 0, 0, 0, 9];
+    assert_eq!(snapshot(&[]), enhanced);
+    assert_eq!(snapshot(&["--core2x"]), enhanced);
+    assert_eq!(snapshot(&["--core1x"]), legacy);
+    assert_eq!(snapshot(&["--cpu-2x"]), legacy);
+}
+
+#[test]
+fn core2x_pgz_and_ram_stream_can_cross_an_sram_quarter() {
+    let dir = WorkDir::new();
+    let mut image = pgz(3, &[0xdb]);
+    add_segment(&mut image, 0x07_ffff, &[0x5a, 0xa5]);
+    fs::write(dir.0.join("edge.pgz"), image).unwrap();
+    let args = ["edge.pgz", "--ram-frames", "524287:2", "--frames", "1"];
+    let default = dir.run(&args);
+    assert!(default.status.success(), "{default:?}");
+    assert_eq!(default.stdout, [0x5a, 0xa5]);
+    let explicit = dir.run(&[&args[..], &["--core2x"]].concat());
+    assert!(explicit.status.success(), "{explicit:?}");
+    assert_eq!(explicit.stdout, default.stdout);
+    assert_eq!(explicit.stderr, default.stderr);
+    dir.reject(&[&args[..], &["--core1x"]].concat(), "exceeds physical RAM");
+    dir.reject(
+        &["edge.pgz", "--core1x", "--frames", "1"],
+        "outside a K2 SRAM window",
+    );
+}
+
+#[test]
+fn core2x_pgz_displays_128_colors_and_pollable_hardware_lines() {
+    let dir = WorkDir::new();
+    let mut code = Vec::new();
+    let mut art = Vec::new();
+    write8(&mut code, 0, 8);
+    write8(&mut code, 0xd000, 0x2c);
+    write8(&mut code, 0xd100, 1);
+    write8(&mut code, 0xd103, 8);
+    write8(&mut code, 1, 1);
+    write8(&mut code, 0xd000 + 4 * 225 + 1, 255);
+    for n in 1..=128 {
+        write8(&mut code, 0xd002 + 4 * n, n as u8);
+        art.extend([n as u8; 64]);
+    }
+    for n in 0..128u16 {
+        if n % 64 == 0 {
+            write8(&mut code, 1, n as u8);
+        }
+        let base = 0xd900 + (n % 64) * 8;
+        let [lo, hi] = (n * 64).to_le_bytes();
+        let [x, xh] = (32 + n % 16 * 20).to_le_bytes();
+        let [y, yh] = (32 + n / 16 * 30).to_le_bytes();
+        for (i, v) in [0x61, lo, hi, 16, x, xh, y, yh].into_iter().enumerate() {
+            write8(&mut code, base + i as u16, v);
+        }
+    }
+    for enable in [0, 1] {
+        let mut part = code.clone();
+        write8(&mut part, 0xd00a, enable);
+        for (i, v) in [225, 0, 0, 63, 1, 239, 239].into_iter().enumerate() {
+            write8(&mut part, 0xd181 + i as u16, v);
+        }
+        write8(&mut part, 0xd180, 3);
+        part.extend([0xad, 0x80, 0xd1, 0x30, 0xfb]); // BMI while busy
+        write8(&mut part, 0xd00d, 7); // visible only if polling finishes
+        part.push(0xdb); // STP keeps the cycle count exact.
+        let mut image = pgz(3, &part);
+        add_segment(&mut image, 0x10_0000, &art);
+        fs::write(dir.0.join("banks.pgz"), image).unwrap();
+        let run = dir.run(&["banks.pgz", "--core2x", "--frames", "1", "--rgb-frames"]);
+        let status = String::from_utf8(run.stderr).unwrap();
+        assert!(run.status.success(), "{status}");
+        assert!(status.contains("1 frames, 210000 cycles,"), "{status}");
+        assert_eq!(run.stdout.len(), 640 * 480 * 3);
+        let pixel = |x: usize, y: usize| {
+            let at = 3 * (y * 640 + x);
+            &run.stdout[at..at + 3]
+        };
+        for n in 0..128 {
+            let value = if enable == 1 && n >= 64 {
+                [0, 0, 7]
+            } else {
+                [n as u8 + 1, 0, 0]
+            };
+            assert_eq!(pixel(n % 16 * 40, n / 16 * 60), &value, "slot {n}");
+        }
+        for x in 0..640 {
+            let value = if enable == 1 { [0, 255, 0] } else { [0, 0, 7] };
+            assert_eq!(pixel(x, 479), &value);
+        }
+    }
+}
+
+#[test]
+fn core2x_text_and_ram_streams_use_the_contiguous_memory_map() {
+    let dir = WorkDir::new();
+    let mut code = Vec::new();
+    for (port, value) in [
+        (0, 8),
+        (0xd001, 0x40),
+        (0xd300, 1),
+        (0xd306, 0x10),
+        (0xd30a, 0x11),
+    ] {
+        write8(&mut code, port, value);
+    }
+    // Put a character into the second cell with a long CPU store.
+    code.extend([0xa9, b'2', 0x8f, 2, 0, 0x10, 0x80, 0xfe]);
+    let mut image = pgz(3, &code);
+    add_segment(&mut image, 0x10_0000, &[b'K', 0, b'?', 0]);
+    fs::write(dir.0.join("flat.pgz"), image).unwrap();
+    let run = dir.run(&[
+        "--core2x", "flat.pgz", "--frames", "1", "--expect", "K2", "--text",
+    ]);
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(run.stdout).unwrap().lines().nth(1),
+        Some("K2")
+    );
+    let run = dir.run(&[
+        "flat.pgz",
+        "--ram-frames",
+        "1048576:4",
+        "--core2x",
+        "--frames",
+        "1",
+    ]);
+    assert_eq!(run.stdout, [b'K', 0, b'2', 0]);
+    dir.reject(
+        &["flat.pgz", "--core1x", "--frames", "1"],
+        "valid with --core2x",
+    );
 }

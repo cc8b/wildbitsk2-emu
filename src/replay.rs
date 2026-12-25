@@ -112,9 +112,9 @@ impl MouseReplay {
         .map(Self)
     }
 
-    pub fn inject(&mut self, frame: u64, mouse: &mut Mouse) {
+    pub fn inject(&mut self, frame: u64, mouse: &mut Mouse, margin: i16) {
         while let Some((_, event)) = self.0.pop_front_if(|(when, _)| *when == frame) {
-            mouse.point(event.x, event.y, event.buttons);
+            mouse.point(event.x, event.y + margin, event.buttons);
         }
     }
 }

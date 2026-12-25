@@ -27,7 +27,9 @@ target/release/k2emu demo.pgz --frames 24 --mouse input.mouse --png after.png
 
 Each line contains four decimal numbers in `FRAME X Y BUTTONS` order.
 Frame numbers start at zero. Use X from 0 to 319 and Y from 0 to 199
-in unrotated guest coordinates, starting at the top left. Button masks
+in unrotated guest coordinates, starting at the top left. With
+`--crop-200` the first row of a 60 Hz viewport is raster line 20, just
+like a click at the top of the cropped window. Button masks
 are 0 for neither, 1 for left, 2 for right and 3 for both. A sample
 holds until the next one. List samples chronologically. Equal-frame
 samples keep file order. Blank lines and `#` comments are ignored.
